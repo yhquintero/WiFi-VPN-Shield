@@ -2247,13 +2247,13 @@ if ($Mode -ne "UI") {
                 $adapterName = [string](Get-PayloadValue -Payload $payloadObject -Name 'AdapterName')
                 $result = Invoke-AutoWorkflow -AdapterName $adapterName
                 if ($null -eq (Get-PayloadValue -Payload $result -Name 'Current')) {
-                    $result | Add-Member -NotePropertyName Current -Value (Get-CurrentWiFiInfo -AdapterName $adapterName) -Force
+                    $result | Add-Member -NotePropertyName Current -NotePropertyValue (Get-CurrentWiFiInfo -AdapterName $adapterName) -Force
                 }
                 if ($null -eq (Get-PayloadValue -Payload $result -Name 'InternetOnline')) {
                     $connectivity = Test-InternetConnectivity
-                    $result | Add-Member -NotePropertyName InternetOnline -Value ([bool]$connectivity.Online) -Force
-                    $result | Add-Member -NotePropertyName InternetSource -Value ([string]$connectivity.Source) -Force
-                    $result | Add-Member -NotePropertyName InternetMessage -Value ([string]$connectivity.Message) -Force
+                    $result | Add-Member -NotePropertyName InternetOnline -NotePropertyValue ([bool]$connectivity.Online) -Force
+                    $result | Add-Member -NotePropertyName InternetSource -NotePropertyValue ([string]$connectivity.Source) -Force
+                    $result | Add-Member -NotePropertyName InternetMessage -NotePropertyValue ([string]$connectivity.Message) -Force
                 }
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Auto" -Success $result.Success -Message $result.Message -Data $result
@@ -2309,9 +2309,9 @@ if ($Mode -ne "UI") {
                 if ($null -eq $connectivity) {
                     $connectivity = [pscustomobject]@{ Online = $false; Source = ""; Message = "No se pudo comprobar acceso a Internet" }
                 }
-                $data | Add-Member -NotePropertyName InternetOnline -Value ([bool]$connectivity.Online) -Force
-                $data | Add-Member -NotePropertyName InternetSource -Value ([string]$connectivity.Source) -Force
-                $data | Add-Member -NotePropertyName InternetMessage -Value ([string]$connectivity.Message) -Force
+                $data | Add-Member -NotePropertyName InternetOnline -NotePropertyValue ([bool]$connectivity.Online) -Force
+                $data | Add-Member -NotePropertyName InternetSource -NotePropertyValue ([string]$connectivity.Source) -Force
+                $data | Add-Member -NotePropertyName InternetMessage -NotePropertyValue ([string]$connectivity.Message) -Force
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Scan" -Success $true -Message "Escaneo completado." -Data $data
             }

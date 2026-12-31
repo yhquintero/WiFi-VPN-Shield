@@ -18,7 +18,13 @@ Al abrir la ventana se inicia automáticamente el siguiente proceso:
 5. Inicia la vigilancia de Wi-Fi/VPN y la medición periódica de Internet.
 
 El refresco inicial se ejecuta como una tarea `Scan` independiente y, cuando termina
-correctamente, continúa con el flujo `Auto`; las dos tareas no se solapan.
+correctamente, continúa con el flujo `Auto`; las dos tareas no se solapan. Si `Scan`
+encuentra una conexión activa, también puede recuperar su SSID y perfil desde la
+interfaz sin reemplazar una selección manual posterior.
+
+La vigilancia de Wi-Fi y sus contadores RX/TX no depende de que Internet responda.
+Si HTTP falla, la interfaz muestra el estado “sin Internet” y el monitor Wi-Fi puede
+seguir midiendo el tráfico real; no se presenta esa situación como Internet confirmado.
 
 Si no hay una red con perfil guardado, el programa lo indica y no intenta adivinar
 credenciales. La opción **Red sin perfil** permite autorizar la introducción de la
@@ -40,8 +46,12 @@ contraseña y crear el perfil mediante Windows.
   certificados o credenciales. WPA2, WPA3 y redes abiertas tienen rutas distintas.
 
 El worker actualiza SSID y perfil después de un cambio para que la vigilancia no
-intente reconectar a la red anterior. La conmutación puede interrumpir temporalmente
-la VPN; no se garantiza una conexión permanente.
+intente reconectar a la red anterior. Si el listado de perfiles tiene un formato que
+el parser no reconoce, se usa como fallback el perfil que `netsh wlan show interfaces`
+muestra para la conexión actual. El botón **Diagnóstico** incluye el listado de
+perfiles y la salida de interfaces sin `key=clear`, para poder revisar las etiquetas
+reales sin exportar ni registrar la clave Wi-Fi. La conmutación puede interrumpir
+temporalmente la VPN; no se garantiza una conexión permanente.
 
 ### Transporte de workers
 
@@ -78,8 +88,12 @@ nunca el contenido completo ni la cadena Base64.
 
 Fast.com se mantiene como primera opción oficial en el navegador. No se incluye una
 implementación inestable de scraping de su token/API no documentada; la medición
-automática utiliza Cloudflare, OVH y, si falla, Cachefly. Respuestas `Forbidden`, HTML/JSON,
-cuerpos pequeños o descargas incompletas se rechazan.
+automática utiliza Cloudflare, OVH y, si falla, Cachefly. Las descargas usan
+`HttpWebRequest`, con el proxy del sistema y sin suplantar cabeceras de navegador.
+Respuestas `Forbidden`, HTML/JSON, cuerpos pequeños, descargas incompletas o tiempos
+superados se rechazan; cuando todas fallan, el resultado conserva el detalle de cada
+endpoint para distinguir HTTP, DNS, conexión o timeout. No se cambian endpoints ni se
+ejecutan resets de TCP/IP como parte de una medición.
 
 La vigilancia puede reconectar Wi-Fi y recuperar servicios o adaptadores VPN existentes
 sin reiniciar TCP/IP automáticamente. No garantiza que la VPN nunca se desconecte ni que
@@ -111,7 +125,14 @@ cualquier proyecto, junto con el registro de esta iteración y sus criterios de 
 
 La validación visual, de Wi-Fi, VPN y de medición debe hacerse en un Windows 11 real con
 el adaptador MT7921; la validación de sintaxis en otro entorno no sustituye esa prueba.
-En ese equipo, con sesión de administrador:
+En ese equipo, con sesión de administrador, pulsa **Diagnóstico** antes de `Auto` y conserva
+la salida de `netsh wlan show profiles` y `netsh wlan show interfaces` sin `key=clear`.
+Si las mediciones fallan, conserva también el detalle de cada endpoint y las comprobaciones
+de solo lectura `Resolve-DnsName` y `Test-NetConnection -Port 443` para esos hosts, sin
+incluir credenciales ni datos de proxy. Estas evidencias son necesarias para diagnosticar
+DNS, TCP y proxy antes de cambiar cualquier endpoint.
+
+Ejecuta las siguientes comprobaciones:
 
 1. Ejecuta `.\WiFi-VPN-Shield-v4.ps1` desde `D:\Proyectos\Github\WiFi-VPN-Shield` con
    Windows PowerShell 5.1 y repite con PowerShell 7.
@@ -134,6 +155,11 @@ En ese equipo, con sesión de administrador:
 7. Redimensiona la ventana y comprueba que el gráfico no emite `MethodException`, que
    Wi-Fi RX/TX, Internet y VPN RX/TX aparecen por separado y que los botones permanecen
    compactos. La primera muestra debe mostrar `--` hasta disponer de un delta válido.
+
+Para considerar resueltos estos fallos se requiere el recorrido completo `Scan → Auto →
+Connect`, el inicio de los monitores y dos muestras consecutivas con RX/TX medidos. La
+medición de Internet debe probar el fallback Cloudflare/OVH/Cachefly y mostrar un valor
+real o el error concreto de cada fuente; no basta con que cambie el texto de la interfaz.
 
 Las comprobaciones estáticas no sustituyen esta prueba. Si el worker recibe un payload
 incompleto, revisa la línea `Payload recibido`: debe mostrar el tipo y las claves reales.

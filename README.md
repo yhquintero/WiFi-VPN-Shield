@@ -40,4 +40,6 @@ La validación visual, de Wi-Fi, VPN y de medición debe hacerse en un Windows 1
 4. Abre OpenVPN Connect, conecta un perfil y comprueba RX/TX, duración, estado, IP local y servidor (o el aviso honesto “no detectado”).
 5. Repite la medición de Internet y verifica que los cuerpos incompletos, HTML/JSON y respuestas `Forbidden` no se presentan como velocidad válida.
 
-Estos pasos siguen pendientes en este entorno; no se debe fusionar el PR como validado hasta completarlos.
+Las comprobaciones estáticas no sustituyen esta prueba. Si el worker recibe un payload incompleto, revisa la línea `Payload recibido` del registro: la nueva versión muestra el SSID y el perfil que llegan al worker. `Monitor` puede recuperarlos desde la conexión actual como fallback, pero `Connect` debe recibir el SSID explícitamente.
+
+Si un comando de la reparación profunda devuelve `Acceso denegado`, el programa la informa como **reparación parcial**, no como un éxito; repite esa operación desde una sesión elevada si Windows lo solicita.

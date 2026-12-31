@@ -71,6 +71,20 @@ La vigilancia puede reconectar Wi-Fi y recuperar servicios o adaptadores VPN exi
 sin reiniciar TCP/IP automáticamente. No garantiza que la VPN nunca se desconecte ni que
 la velocidad supere el ancho de banda contratado.
 
+### Interfaz compacta
+
+La iteración aplicada según `PROMPT_ESPECIAL.md` corrige el estiramiento de los
+botones sin eliminar ninguna acción:
+
+- `New-UIButton` fija ancho, alto y `AutoSize = false`; ya no usa `Dock = Fill`
+  para los botones, por lo que no ocupan toda la celda disponible.
+- Los paneles de control declaran filas de tamaño `Absolute` y una última fila
+  `Percent` que absorbe el espacio libre al maximizar o redimensionar.
+- Los botones de redes, conexión, vigilancia, medición y registro conservan sus
+  eventos y tienen tamaños compactos; las casillas también conservan su texto.
+- La comprobación visual debe incluir Windows 11, escala de pantalla y ventana
+  maximizada. La validación estática no demuestra el aspecto renderizado.
+
 ## Prompt profesional reutilizable
 
 [`PROMPT_ESPECIAL.md`](PROMPT_ESPECIAL.md) contiene un único prompt para aplicar en

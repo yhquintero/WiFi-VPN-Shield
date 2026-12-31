@@ -2083,7 +2083,7 @@ function Draw-Graph {
             )
             foreach ($item in $series) {
                 $pen = [System.Drawing.Pen]::new($item.Color, 2)
-                $points = [System.Drawing.PointF[]]@()
+                $points = [System.Collections.Generic.List[System.Drawing.PointF]]::new()
                 try {
                     for ($i = 0; $i -lt $count; $i++) {
                         $sample = $script:GraphSamples[$i]
@@ -2101,10 +2101,19 @@ function Draw-Graph {
                         if (-not $hasValue) { continue }
                         $x = $plotLeft + (($i / $denominator) * $plotWidth)
                         $y = $plotBottom - (($value / $maxValue) * $plotHeight)
-                        $points += [System.Drawing.PointF]::new([float]$x, [float]$y)
+                        [void]$points.Add([System.Drawing.PointF]::new([float]$x, [float]$y))
                     }
-                    if ($points.Length -gt 1) { $Graphics.DrawLines($pen, $points) }
-                    elseif ($points.Length -eq 1) { $Graphics.FillEllipse([System.Drawing.Brushes]::White, $points[0].X - 2, $points[0].Y - 2, 4, 4) }
+                    if ($points.Count -gt 1) {
+                        for ($pointIndex = 1; $pointIndex -lt $points.Count; $pointIndex++) {
+                            $previousPoint = $points[$pointIndex - 1]
+                            $currentPoint = $points[$pointIndex]
+                            $Graphics.DrawLine($pen, [float]($previousPoint.X), [float]($previousPoint.Y), [float]($currentPoint.X), [float]($currentPoint.Y))
+                        }
+                    }
+                    elseif ($points.Count -eq 1) {
+                        $point = $points[0]
+                        $Graphics.FillEllipse([System.Drawing.Brushes]::White, [float]($point.X - 2), [float]($point.Y - 2), 4.0, 4.0)
+                    }
                 }
                 finally { $pen.Dispose() }
             }

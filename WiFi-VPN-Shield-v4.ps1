@@ -108,27 +108,51 @@ function Write-WorkerLog {
     })
 }
 
+function ConvertTo-WorkerJson {
+    param([object]$Value, [int]$Depth = 8)
+    try {
+        $json = ConvertTo-Json -InputObject $Value -Depth $Depth -Compress -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace($json)) { return [string]$json }
+    }
+    catch { }
+    return $null
+}
+
 function Flush-WorkerEvents {
     $events = $script:WorkerEventQueue.ToArray()
     $script:WorkerEventQueue.Clear()
-    foreach ($event in $events) { $event }
+    foreach ($event in $events) {
+        $eventJson = ConvertTo-WorkerJson -Value $event
+        if ($null -ne $eventJson) { $eventJson; continue }
+        $fallbackEvent = [pscustomobject]@{
+            Kind = "Log"; Action = $script:WorkerMode; Level = "WARN"
+            Message = "No se pudo serializar un evento del worker."
+        }
+        $fallbackJson = ConvertTo-WorkerJson -Value $fallbackEvent -Depth 4
+        if ($null -ne $fallbackJson) { $fallbackJson }
+    }
 }
 
 function Write-WorkerResult {
     param([string]$Action, [bool]$Success, [string]$Message, [object]$Data = $null)
-    [pscustomobject]@{
+    $result = [pscustomobject]@{
         Kind = "Result"; Action = $Action; Success = $Success; Message = $Message; Data = $Data
     }
+    $resultJson = ConvertTo-WorkerJson -Value $result
+    if ($null -eq $resultJson) {
+        $fallbackResult = [pscustomobject]@{
+            Kind = "Result"; Action = $Action; Success = $false
+            Message = "No se pudo serializar el resultado del worker."; Data = $null
+        }
+        $resultJson = ConvertTo-WorkerJson -Value $fallbackResult -Depth 4
+    }
+    if ($null -eq $resultJson) { throw "No se pudo serializar el resultado del worker." }
+    $resultJson
 }
 
 function Get-PayloadValue {
     param([object]$Payload, [string]$Name, [int]$Depth = 0)
     if ($null -eq $Payload) { return $null }
-    try {
-        $basePayload = $Payload.PSObject.BaseObject
-        if ($null -ne $basePayload) { $Payload = $basePayload }
-    }
-    catch { }
 
     if ($Payload -is [string]) {
         $jsonText = $Payload.Trim()
@@ -2151,13 +2175,6 @@ if ($Mode -ne "UI") {
         # objeto en Object[]. Solo se desempaqueta si el JSON original era un
         # objeto; un array JSON real sigue siendo rechazado.
         for ($payloadPass = 0; $payloadPass -lt 5; $payloadPass++) {
-            if ($null -ne $payloadObject) {
-                try {
-                    $payloadBaseObject = $payloadObject.PSObject.BaseObject
-                    if ($null -ne $payloadBaseObject) { $payloadObject = $payloadBaseObject }
-                }
-                catch { }
-            }
             if ($payloadObject -is [string]) {
                 $nestedJson = $payloadObject.Trim().Trim([char]0xFEFF).Trim()
                 if ($nestedJson.StartsWith('{')) { $payloadRootIsObject = $true }
@@ -3323,10 +3340,20 @@ function Start-BackgroundTask {
             $workerScriptPath = $using:jobScriptPath
             $workerMode = $using:jobMode
             $workerPayload = $using:jobPayload
-            if ([string]::IsNullOrWhiteSpace($workerMode) -or $workerMode -eq 'UI') {
-                throw "El modo del worker no es válido."
+            $ErrorActionPreference = 'Stop'
+            try {
+                if ([string]::IsNullOrWhiteSpace($workerMode) -or $workerMode -eq 'UI') {
+                    throw "El modo del worker no es válido."
+                }
+                & $workerScriptPath -Mode $workerMode -Payload $workerPayload -FromJobWrapper
             }
-            & $workerScriptPath -Mode $workerMode -Payload $workerPayload -FromJobWrapper
+            catch {
+                $wrapperError = [pscustomobject]@{
+                    Kind = "Result"; Action = [string]$workerMode; Success = $false
+                    Message = "No se pudo iniciar el worker: $($_.Exception.Message)"; Data = $null
+                }
+                ConvertTo-Json -InputObject $wrapperError -Depth 4 -Compress
+            }
         } -ErrorAction Stop
         $script:BackgroundJobs[$Name] = $job
         return $true
@@ -3368,20 +3395,24 @@ function Set-NetworkListItems {
 function Handle-BackgroundResult {
     param([object]$Result)
     if ($null -eq $Result) { return }
-    try {
-        $resultBaseObject = $Result.PSObject.BaseObject
-        if ($null -ne $resultBaseObject) { $Result = $resultBaseObject }
-    }
-    catch { }
     for ($resultPass = 0; $resultPass -lt 3 -and $Result -is [string]; $resultPass++) {
         try { $Result = ConvertFrom-Json -InputObject $Result }
         catch { break }
     }
-    if ($Result -is [System.Array] -and $Result.Count -eq 1) { $Result = $Result[0] }
+    if ($Result -is [System.Array]) {
+        foreach ($item in $Result) { Handle-BackgroundResult -Result $item }
+        return
+    }
 
     $resultKind = [string](Get-PayloadValue -Payload $Result -Name 'Kind')
     if ([string]::IsNullOrWhiteSpace($resultKind)) {
-        Write-Log "La tarea devolvió una salida no reconocida: $Result" "WARN"
+        $outputType = if ($null -eq $Result) { "null" } else { $Result.GetType().FullName }
+        $outputProperties = @()
+        try { $outputProperties = @($Result.PSObject.Properties | ForEach-Object { $_.Name }) }
+        catch { }
+        $outputProperties = @($outputProperties | Where-Object { $_ -notin @('Password', 'Passphrase', 'Credentials', 'SharedKey', 'KeyMaterial') })
+        $outputLength = if ($Result -is [string]) { $Result.Length } elseif ($Result -is [System.Array]) { $Result.Count } else { 0 }
+        Write-Log "La tarea devolvió una salida no reconocida: tipo=$outputType; propiedades=[$($outputProperties -join ', ')]; longitud=$outputLength" "WARN"
         return
     }
     if ($resultKind -eq "Log") {

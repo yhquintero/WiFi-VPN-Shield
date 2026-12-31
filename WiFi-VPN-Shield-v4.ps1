@@ -28,7 +28,7 @@ param(
 )
 
 # Compatibilidad con trabajadores antiguos que recibían "Modo|base64:..." en
-# un único argumento. Los trabajos nuevos usan $using: y parámetros nombrados.
+# un único argumento. Los trabajos nuevos usan un scriptblock autocontenido.
 if (-not [string]::IsNullOrWhiteSpace($Mode) -and $Mode.Contains('|')) {
     $modeParts = @($Mode -split '\|', 2)
     if ($modeParts.Count -eq 2 -and $modeParts[1].StartsWith('base64:')) {
@@ -95,12 +95,23 @@ function Write-WorkerResult {
 function Get-PayloadValue {
     param([object]$Payload, [string]$Name)
     if ($null -eq $Payload) { return $null }
+
+    # Windows PowerShell 5.1 puede deserializar ConvertFrom-Json como un
+    # PSObject cuyas propiedades no se resuelven de forma fiable con el
+    # indexador por nombre. Recorremos la colección y comparamos sin distinción
+    # de mayúsculas; también admitimos hashtables y diccionarios.
     if ($Payload -is [System.Collections.IDictionary]) {
-        if ($Payload.Contains($Name)) { return $Payload[$Name] }
+        foreach ($key in $Payload.Keys) {
+            if ([string]$key -ieq $Name) { return $Payload[$key] }
+        }
         return $null
     }
-    $property = $Payload.PSObject.Properties[$Name]
-    if ($null -ne $property) { return $property.Value }
+    try {
+        foreach ($property in $Payload.PSObject.Properties) {
+            if ($property.Name -ieq $Name) { return $property.Value }
+        }
+    }
+    catch { return $null }
     return $null
 }
 
@@ -109,14 +120,15 @@ function Repair-NetshText {
 
     # Windows 11 24H2 puede emitir UTF-8 mientras PowerShell 5.1 usa OEM.
     # Si la captura ya contiene ese mojibake, recuperamos los bytes originales.
-    if ([string]::IsNullOrEmpty($Text) -or $Text -notmatch '[├│┬┴┼─]') { return $Text }
+    $mojibakePattern = '[├│┬┴┼─┌┐└┘═║╔╗╚╝]'
+    if ([string]::IsNullOrEmpty($Text) -or $Text -notmatch $mojibakePattern) { return $Text }
     $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
     foreach ($codePage in @(850, 437)) {
         try {
             $legacy = [System.Text.Encoding]::GetEncoding($codePage)
             $bytes = $legacy.GetBytes($Text)
             $repaired = $utf8.GetString($bytes)
-            if ($repaired -notmatch '[├│┬┴┼─]') { return $repaired }
+            if ($repaired -notmatch $mojibakePattern) { return $repaired }
         }
         catch { }
     }
@@ -1177,6 +1189,7 @@ function Invoke-Restore {
 function Invoke-DeepRepair {
     $success = $true
     $outputs = New-Object System.Collections.Generic.List[string]
+    $failedCommands = New-Object System.Collections.Generic.List[string]
     $commands = @(
         @{ File = 'netsh'; Args = 'winsock reset' },
         @{ File = 'netsh'; Args = 'int ip reset' },
@@ -1188,13 +1201,28 @@ function Invoke-DeepRepair {
         $file = [string]$command.File
         $output = & $file @arguments 2>&1
         $code = $LASTEXITCODE
-        [void]$outputs.Add("$($command.File) $($command.Args): código $code $($output -join ' ')")
-        if ($code -ne 0) { $success = $false }
+        $outputLines = @($output | ForEach-Object { Repair-NetshText -Text ([string]$_) })
+        $outputText = [string]($outputLines -join ' ')
+        [void]$outputs.Add("$($command.File) $($command.Args): código $code $outputText")
+        if ($code -ne 0) {
+            $success = $false
+            [void]$failedCommands.Add("$file $($command.Args) (código $code)")
+            if ($outputText -match '(?i)acceso denegado|access denied|requires elevation|requiere elevaci') {
+                Write-WorkerLog "$file $($command.Args) requiere una sesión elevada. Ejecuta el script como Administrador y repite la reparación." "WARN"
+            }
+        }
     }
     $level = if ($success) { 'INFO' } else { 'WARN' }
     foreach ($line in $outputs) { Write-WorkerLog -Message $line -Level $level }
-    Write-WorkerLog "Reparación ejecutada. Reinicia Windows para completar Winsock/TCP/IP." "WARN"
-    return [pscustomobject]@{ Success = $success; Message = "Reparación de red ejecutada; reinicia el equipo." }
+    $message = if ($success) {
+        "Reparación completada; reinicia Windows para completar Winsock/TCP/IP."
+    } else {
+        "Reparación parcial: $($failedCommands -join ', '). Revisa los comandos fallidos y reinicia Windows."
+    }
+    Write-WorkerLog $message "WARN"
+    return [pscustomobject]@{
+        Success = $success; Message = $message; FailedCommands = $failedCommands.ToArray()
+    }
 }
 
 function Invoke-Diagnostic {
@@ -1484,8 +1512,27 @@ function Start-MonitorWorker {
         if ($null -ne $adapter) { $AdapterName = [string]$adapter.Name }
     }
     if ([string]::IsNullOrWhiteSpace($AdapterName)) { throw "No se detectó un adaptador Wi-Fi físico." }
-    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = Find-WiFiProfile -SSID $SSID }
+
+    # Si el payload llegó incompleto, no dejamos la vigilancia muerta: recuperamos
+    # el SSID actual y su perfil desde Windows. Esto es un fallback defensivo; el
+    # transporte corregido debería recibir estos valores directamente.
+    $recoveredMonitorPayload = $false
+    if ([string]::IsNullOrWhiteSpace($SSID)) {
+        $currentForMonitor = Get-CurrentWiFiInfo -AdapterName $AdapterName
+        if ($null -ne $currentForMonitor -and -not [string]::IsNullOrWhiteSpace($currentForMonitor.SSID)) {
+            $SSID = [string]$currentForMonitor.SSID
+            $recoveredMonitorPayload = $true
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($SSID)) { throw "No se pudo determinar el SSID para iniciar la vigilancia." }
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) {
+        $ProfileName = Find-WiFiProfile -SSID $SSID
+        if (-not [string]::IsNullOrWhiteSpace($ProfileName)) { $recoveredMonitorPayload = $true }
+    }
     if ([string]::IsNullOrWhiteSpace($ProfileName)) { throw "No se encontró el perfil de '$SSID'." }
+    if ($recoveredMonitorPayload) {
+        Write-WorkerLog "Payload incompleto; SSID y perfil recuperados desde la conexión actual: '$SSID' / '$ProfileName'." "WARN"
+    }
 
     $previousStats = $null
     $previousVpnStats = $null
@@ -1681,7 +1728,12 @@ if ($Mode -ne "UI") {
     }
     catch { }
     if ($currentBuild -ge 26100) {
-        try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
+        try {
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [Console]::OutputEncoding = $utf8NoBom
+            $OutputEncoding = $utf8NoBom
+        }
+        catch { }
     }
     Import-Module NetAdapter -ErrorAction SilentlyContinue
     Import-Module NetIPAddress -ErrorAction SilentlyContinue
@@ -1694,6 +1746,20 @@ if ($Mode -ne "UI") {
             $payloadJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payloadJson.Substring(7)))
         }
         $payload = ConvertFrom-Json $payloadJson
+        if ($Mode -in @('Connect', 'Monitor', 'Auto', 'Disconnect')) {
+            $payloadSSID = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
+            $payloadProfile = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
+            if ([string]::IsNullOrWhiteSpace($payloadProfile)) {
+                $payloadProfile = [string](Get-PayloadValue -Payload $payload -Name 'TargetProfile')
+            }
+            $payloadKeys = @()
+            try {
+                if ($payload -is [System.Collections.IDictionary]) { $payloadKeys = @($payload.Keys) }
+                else { $payloadKeys = @($payload.PSObject.Properties | ForEach-Object { $_.Name }) }
+            }
+            catch { }
+            Write-WorkerLog "Payload recibido: Mode=$Mode; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
+        }
         switch ($Mode) {
             "Auto" {
                 $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
@@ -1769,7 +1835,7 @@ if ($Mode -ne "UI") {
                 Write-WorkerResult -Action "Diagnostic" -Success $true -Message $result.Message -Data $result
             }
             "Speed" {
-                $result = Invoke-SpeedTest
+                $result = Invoke-SpeedTest -TimeoutSeconds 20 -MinimumBytes 1048576 -MaxBytes 11534336
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Speed" -Success $result.Success -Message $result.Message -Data $result
             }
@@ -2207,18 +2273,17 @@ function Start-BackgroundTask {
         $json = ConvertTo-Json -InputObject $Payload -Depth 4 -Compress
         $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
         $payloadArgument = "base64:" + [System.Convert]::ToBase64String($payloadBytes)
-        # No dependas de ArgumentList: en algunos PowerShell 5.1/7.x el payload
-        # puede llegar como {} al usar -FilePath. $using: transporta strings
-        # serializados y el worker recibe parámetros nombrados explícitos.
-        $jobPath = [string]$script:ScriptPath
-        $jobMode = [string]$Mode
-        $jobPayload = [string]$payloadArgument
-        $job = Start-Job -Name $Name -ErrorAction Stop -ScriptBlock {
-            $path = $using:jobPath
-            $mode = $using:jobMode
-            $payload = $using:jobPayload
-            & $path -Mode $mode -Payload $payload
-        }
+
+        # El scriptblock se crea con literales autocontenidos. Así no depende de
+        # $using:, ArgumentList ni de la serialización de variables en PowerShell
+        # 5.1: el worker recibe exactamente el mismo modo y payload que la UI.
+        # Las comillas simples se duplican para que rutas/SSID con ' sean seguros.
+        $pathLiteral = "'" + ([string]$script:ScriptPath).Replace("'", "''") + "'"
+        $modeLiteral = "'" + ([string]$Mode).Replace("'", "''") + "'"
+        $payloadLiteral = "'" + $payloadArgument.Replace("'", "''") + "'"
+        $jobSource = "& $pathLiteral -Mode $modeLiteral -Payload $payloadLiteral"
+        $jobScript = [scriptblock]::Create($jobSource)
+        $job = Start-Job -Name $Name -ErrorAction Stop -ScriptBlock $jobScript
         $script:BackgroundJobs[$Name] = $job
         return $true
     }
@@ -2389,8 +2454,12 @@ function Handle-BackgroundResult {
     }
 
     if (-not $Result.Success) {
-        Write-Log -Message $Result.Message -Level "ERROR"
-        if ($action -eq "Monitor") {
+        $resultLogLevel = if ($action -eq "DeepRepair") { "WARN" } else { "ERROR" }
+        Write-Log -Message $Result.Message -Level $resultLogLevel
+        if ($action -eq "DeepRepair") {
+            Update-StatusUI -MainText "$($script:IcoGear) REPARACIÓN PARCIAL" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText $Result.Message
+        }
+        elseif ($action -eq "Monitor") {
             $script:Monitoring = $false
             Update-StatusUI -MainText "$($script:IcoX) ERROR EN VIGILANCIA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $Result.Message
         }
@@ -2564,6 +2633,15 @@ function Check-BackgroundJobs {
                 else { $script:InternetText = "Internet real ↓: detenido" }
                 Write-Log "El monitor de Internet terminó." "WARN"
                 Update-SpeedUI
+            }
+            if ($name -eq 'Speed' -and $job.State -in @('Failed', 'Stopped', 'Disconnected')) {
+                $stoppedByUser = $job.State -eq 'Stopped'
+                $script:SpeedTestText = if ($stoppedByUser) { "Prueba: cancelada" } else { "Prueba: error" }
+                $script:InternetText = if ($stoppedByUser) { "Internet real ↓: medición cancelada" } else { "Internet real ↓: error" }
+                $script:InternetSampleValid = $false
+                Write-Log "La tarea de velocidad terminó sin un resultado válido." "WARN"
+                Update-SpeedUI
+                Update-GraphSummary
             }
             if ($name -eq 'Monitor' -and $script:Monitoring) {
                 $script:Monitoring = $false
@@ -3050,8 +3128,11 @@ $script:BtnSpeedCancel.Add_Click({
             try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
             $script:BackgroundJobs.Remove('Speed')
             $script:SpeedTestText = "Prueba: cancelada"
+            $script:InternetText = "Internet real ↓: medición cancelada"
+            $script:InternetSampleValid = $false
             Write-Log "Medición de velocidad cancelada." "WARN"
             Update-SpeedUI
+            Update-GraphSummary
         }
     }
     Update-ControlState

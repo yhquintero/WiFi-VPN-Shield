@@ -45,13 +45,13 @@ la VPN; no se garantiza una conexión permanente.
 
 ### Transporte de workers
 
-Los trabajos usan `Start-Job -FilePath` con un único argumento `v1:Base64(Mode|base64:...)`.
-El paquete externo no contiene `|` ni otros metacaracteres de shell; el parser inicial
-lo decodifica y separa `Mode` y payload antes de decodificar JSON. También admite el
-formato anterior `Modo|base64:...` y parámetros normales. No se genera un scriptblock
-en runtime ni se interpola JSON en código. El worker admite una decodificación JSON
-adicional si PowerShell deserializa el objeto como texto y rechaza escalares o arrays
-como payload.
+Los trabajos usan `Start-Job -ScriptBlock` con un wrapper estático. `Mode` y el payload
+Base64 se capturan con `$using:` y el wrapper invoca el mismo `.ps1` con parámetros con
+nombre y `-FromJobWrapper`; así no dependen de `ArgumentList` ni de la línea de comandos
+de `-FilePath` en Windows PowerShell 5.1. El parser conserva compatibilidad con `v1`,
+`Modo|base64:...` y parámetros normales para workers directos o antiguos. El wrapper es
+estático y no interpola JSON en código. El worker admite una decodificación JSON adicional
+si PowerShell deserializa el objeto como texto y rechaza escalares o arrays como payload.
 Los payloads con campos `Password`, `Passphrase`, `Credentials`, `SharedKey` o
 `KeyMaterial` se rechazan. El diagnóstico muestra tipo, claves, SSID y perfil, pero
 nunca el contenido completo ni la cadena Base64.
@@ -61,7 +61,7 @@ nunca el contenido completo ni la cadena Base64.
 - **Tráfico en tiempo real**: área bajo la curva, rejilla, valor actual y leyenda con
   Wi-Fi RX/TX, Internet, VPN RX y VPN TX en KB/s. Los puntos se dibujan con tipos GDI+
   explícitos; la primera muestra sin delta de bytes se marca `--`, no como cero real.
-- **Internet real**: descarga medida desde bytes y tiempo, con Cloudflare y Cachefly
+- **Internet real**: descarga medida desde bytes y tiempo, con Cloudflare, OVH y Cachefly
   como fuentes automáticas. La alcanzabilidad se comprueba además con respuestas HTTP
   reales (`generate_204` o `connecttest.txt`), no con IP, gateway o asociación Wi-Fi.
 - **VPN RX/TX**: diferencias de los contadores del adaptador VPN activo; no son la
@@ -78,7 +78,7 @@ nunca el contenido completo ni la cadena Base64.
 
 Fast.com se mantiene como primera opción oficial en el navegador. No se incluye una
 implementación inestable de scraping de su token/API no documentada; la medición
-automática utiliza Cloudflare y, si falla, Cachefly. Respuestas `Forbidden`, HTML/JSON,
+automática utiliza Cloudflare, OVH y, si falla, Cachefly. Respuestas `Forbidden`, HTML/JSON,
 cuerpos pequeños o descargas incompletas se rechazan.
 
 La vigilancia puede reconectar Wi-Fi y recuperar servicios o adaptadores VPN existentes
@@ -117,7 +117,7 @@ En ese equipo, con sesión de administrador:
    Windows PowerShell 5.1 y repite con PowerShell 7.
 2. Confirma que el log muestra `Script cargado` con la ruta de este archivo,
    `Refresco inicial de conexiones Wi-Fi iniciado` y, en el worker,
-   `transporte=v1` y `transporteCodificado=True`. Debe mostrar las claves `SSID`,
+   `transporte=wrapper`, `tipoEntrada` y `transporteCodificado=True`. Debe mostrar las claves `SSID`,
    `ProfileName` y `AdapterName`, sin el antiguo `tipo=System.String; claves=[Length]`.
    Para `Scan`, un payload vacío `{}` es válido si se recibe como objeto; `JSON=2`
    por sí solo no indica fallo.

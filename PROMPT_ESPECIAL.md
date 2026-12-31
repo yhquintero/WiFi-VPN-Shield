@@ -54,9 +54,10 @@ Devuelve:
 
 Esta iteración usa el mismo criterio para este proyecto:
 
-- Transporte de workers con `Start-Job -FilePath` y un único paquete externo
-  `v1:Base64(Mode|base64:...)`, sin metacaracteres de shell; compatibilidad con el
-  formato anterior, lectura defensiva de JSON y rechazo de payloads escalares o arrays.
+- Transporte de workers con un wrapper estático de `Start-Job -ScriptBlock`: `Mode` y
+  payload Base64 viajan con `$using:` y el wrapper usa parámetros con nombre, sin depender
+  de `ArgumentList`/`-FilePath`. Compatibilidad con formatos anteriores, lectura defensiva
+  de JSON y rechazo de payloads escalares o arrays.
 - Refresco automático al abrir: primero una tarea `Scan` para enumerar las conexiones
   Wi-Fi y, solo después de un resultado válido, el flujo `Auto`, sin solapar tareas.
 - Parsing de perfiles Wi-Fi en español e inglés.
@@ -76,8 +77,8 @@ Esta iteración usa el mismo criterio para este proyecto:
 ### Validación pendiente en Windows 11
 
 1. Ejecutar con PowerShell 5.1 y 7, como administrador, y comprobar que el log
-   muestra el refresco inicial, la ruta del script cargado, `transporte=v1` y
-   `transporteCodificado=True`, con las claves `SSID`, `ProfileName` y `AdapterName`
+   muestra el refresco inicial, la ruta del script cargado, `transporte=wrapper`,
+   `tipoEntrada` y `transporteCodificado=True`, con las claves `SSID`, `ProfileName` y `AdapterName`
    en el payload y sin el antiguo objeto con solo `Length`.
 2. Con dos redes conocidas, simular pérdida de enlace y comprobar el cambio a la
    alternativa; comprobar también el margen de señal, el enfriamiento y que una red

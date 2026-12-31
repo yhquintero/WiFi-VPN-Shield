@@ -2372,12 +2372,23 @@ function New-UILabel {
 }
 
 function New-UIButton {
-    param([string]$Text, [System.Drawing.Color]$BackColor, [System.Drawing.Color]$ForeColor, [int]$Height = 26, [float]$FontSize = 8)
+    param(
+        [string]$Text,
+        [System.Drawing.Color]$BackColor,
+        [System.Drawing.Color]$ForeColor,
+        [int]$Height = 26,
+        [float]$FontSize = 8,
+        [int]$Width = 140
+    )
     $button = New-Object System.Windows.Forms.Button
     $button.Text = $Text
-    $button.Height = $Height
-    $button.Dock = 'Fill'
-    $button.Margin = New-Object System.Windows.Forms.Padding(3)
+    $button.AutoSize = $false
+    # Dock Fill hace que un botón ocupe toda la fila disponible. En este layout
+    # eso producía botones gigantes al redimensionar o al sobrar espacio vertical.
+    $button.Dock = 'None'
+    $button.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
+    $button.Size = New-Object System.Drawing.Size($Width, $Height)
+    $button.Margin = New-Object System.Windows.Forms.Padding(2)
     $button.BackColor = $BackColor
     $button.ForeColor = $ForeColor
     $button.Font = New-Object System.Drawing.Font("Segoe UI", $FontSize, [System.Drawing.FontStyle]::Bold)
@@ -3380,6 +3391,7 @@ $root = New-Object System.Windows.Forms.TableLayoutPanel
 $root.Dock = 'Fill'
 $root.ColumnCount = 1
 $root.RowCount = 5
+[void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 $root.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 64)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 350)))
@@ -3409,6 +3421,7 @@ $main.Dock = 'Fill'
 $main.ColumnCount = 2
 $main.RowCount = 1
 $main.Padding = New-Object System.Windows.Forms.Padding(8)
+[void]$main.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 55)))
 [void]$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
 $root.Controls.Add($main, 0, 1)
@@ -3419,10 +3432,11 @@ $netCard.ColumnCount = 1
 $netCard.RowCount = 4
 $netCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
 $netCard.Margin = New-Object System.Windows.Forms.Padding(0)
+[void]$netCard.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 165)))
-[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 34)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
 $main.Controls.Add($netCard, 0, 0)
 $lblNetHeader = New-UILabel -Text "REDES WI-FI VISIBLES" -Size 8.5 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $lblNetHeader.Dock = 'Fill'
@@ -3443,6 +3457,7 @@ $graphCard.Dock = 'Fill'
 $graphCard.ColumnCount = 1
 $graphCard.RowCount = 3
 $graphCard.Margin = New-Object System.Windows.Forms.Padding(0)
+[void]$graphCard.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$graphCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$graphCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 20)))
 [void]$graphCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 34)))
@@ -3471,17 +3486,20 @@ $networkActions = New-Object System.Windows.Forms.TableLayoutPanel
 $networkActions.Dock = 'Fill'
 $networkActions.ColumnCount = 3
 $networkActions.RowCount = 1
+$networkActions.Margin = New-Object System.Windows.Forms.Padding(0)
+[void]$networkActions.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
 [void]$networkActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 34)))
 [void]$networkActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 31)))
 [void]$networkActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
-$script:BtnRefresh = New-UIButton -Text "$($script:IcoRefresh) Refrescar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(56, 189, 248)) -Height 26 -FontSize 8
+$script:BtnRefresh = New-UIButton -Text "$($script:IcoRefresh) Refrescar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(56, 189, 248)) -Height 24 -FontSize 8 -Width 110
 $networkActions.Controls.Add($script:BtnRefresh, 0, 0)
-$script:BtnAddNetwork = New-UIButton -Text "Red sin perfil" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 26 -FontSize 8
+$script:BtnAddNetwork = New-UIButton -Text "Red sin perfil" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 24 -FontSize 8 -Width 120
 $networkActions.Controls.Add($script:BtnAddNetwork, 1, 0)
 $script:ChkAutoRoam = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoRoam.Text = "Cambiar red auto"
 $script:ChkAutoRoam.Checked = $true
-$script:ChkAutoRoam.Dock = 'Fill'; $script:ChkAutoRoam.AutoSize = $false
+$script:ChkAutoRoam.Dock = 'None'; $script:ChkAutoRoam.AutoSize = $true
+$script:ChkAutoRoam.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
 $script:ChkAutoRoam.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
 $script:ChkAutoRoam.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $networkActions.Controls.Add($script:ChkAutoRoam, 2, 0)
@@ -3492,22 +3510,26 @@ $ctrlCard.Dock = 'Fill'
 $ctrlCard.Margin = New-Object System.Windows.Forms.Padding(0)
 $ctrlCard.AutoScroll = $true
 $ctrlCard.ColumnCount = 1
-$ctrlCard.RowCount = 8
+$ctrlCard.RowCount = 9
 $ctrlCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
-$ctrlHeights = @(24, 30, 30, 28, 30, 26, 48, 30)
+[void]$ctrlCard.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$ctrlHeights = @(24, 28, 28, 28, 28, 28, 54, 28)
 for ($i = 0; $i -lt $ctrlHeights.Count; $i++) {
     $rowHeight = $ctrlHeights[$i]
     [void]$ctrlCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, $rowHeight)))
 }
+# La última fila absorbe el espacio libre. Así ningún botón heredará una altura
+# enorme cuando la ventana se maximice o se redimensionen las columnas.
+[void]$ctrlCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 $main.Controls.Add($ctrlCard, 1, 0)
 $lblCtrlHeader = New-UILabel -Text "CONTROL Y OPTIMIZACIÓN" -Size 8.5 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $lblCtrlHeader.Dock = 'Fill'
 $lblCtrlHeader.TextAlign = 'MiddleLeft'
 $ctrlCard.Controls.Add($lblCtrlHeader, 0, 0)
 
-$script:BtnConnect = New-UIButton -Text "$($script:IcoOk) Conectar y Bloquear red" -BackColor ([System.Drawing.Color]::FromArgb(16, 185, 129)) -ForeColor ([System.Drawing.Color]::White) -Height 32
+$script:BtnConnect = New-UIButton -Text "$($script:IcoOk) Conectar y Bloquear red" -BackColor ([System.Drawing.Color]::FromArgb(16, 185, 129)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -Width 230
 $ctrlCard.Controls.Add($script:BtnConnect, 0, 1)
-$script:BtnOptimize = New-UIButton -Text "$($script:IcoGear) Optimización equilibrada (MT7921/TCP)" -BackColor ([System.Drawing.Color]::FromArgb(245, 158, 11)) -ForeColor ([System.Drawing.Color]::Black) -Height 32 -FontSize 8.5
+$script:BtnOptimize = New-UIButton -Text "$($script:IcoGear) Optimización equilibrada (MT7921/TCP)" -BackColor ([System.Drawing.Color]::FromArgb(245, 158, 11)) -ForeColor ([System.Drawing.Color]::Black) -Height 24 -FontSize 8 -Width 280
 $ctrlCard.Controls.Add($script:BtnOptimize, 0, 2)
 
 # Restaurar y Reparación comparten una fila para que ninguna acción quede
@@ -3517,12 +3539,13 @@ $secondaryActions.Dock = 'Fill'
 $secondaryActions.Margin = New-Object System.Windows.Forms.Padding(0)
 $secondaryActions.ColumnCount = 2
 $secondaryActions.RowCount = 1
+[void]$secondaryActions.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 28)))
 [void]$secondaryActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
 [void]$secondaryActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
-$script:BtnRestore = New-UIButton -Text "$($script:IcoSave) Restaurar copia" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 28 -FontSize 8.5
+$script:BtnRestore = New-UIButton -Text "$($script:IcoSave) Restaurar copia" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 24 -FontSize 8 -Width 150
 $script:BtnRestore.Enabled = $false
 $secondaryActions.Controls.Add($script:BtnRestore, 0, 0)
-$script:BtnDeep = New-UIButton -Text "$($script:IcoBolt) Reparación profunda" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 28 -FontSize 8.5
+$script:BtnDeep = New-UIButton -Text "$($script:IcoBolt) Reparación profunda" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 24 -FontSize 8 -Width 160
 $secondaryActions.Controls.Add($script:BtnDeep, 1, 0)
 $ctrlCard.Controls.Add($secondaryActions, 0, 3)
 
@@ -3530,18 +3553,19 @@ $startStop = New-Object System.Windows.Forms.TableLayoutPanel
 $startStop.Dock = 'Fill'
 $startStop.ColumnCount = 3
 $startStop.RowCount = 1
-[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
-[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 20)))
+[void]$startStop.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 28)))
+[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
+[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 25)))
 [void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 30)))
-$script:BtnStart = New-UIButton -Text "$($script:IcoPlay) Iniciar vigilancia" -BackColor ([System.Drawing.Color]::FromArgb(6, 182, 212)) -ForeColor ([System.Drawing.Color]::Black) -Height 32 -FontSize 8.5
+$script:BtnStart = New-UIButton -Text "$($script:IcoPlay) Iniciar vigilancia" -BackColor ([System.Drawing.Color]::FromArgb(6, 182, 212)) -ForeColor ([System.Drawing.Color]::Black) -Height 24 -FontSize 8 -Width 170
 $script:BtnStart.Enabled = $false
 $startStop.Controls.Add($script:BtnStart, 0, 0)
-$script:BtnStop = New-UIButton -Text "$($script:IcoStop) Detener" -BackColor ([System.Drawing.Color]::FromArgb(239, 68, 68)) -ForeColor ([System.Drawing.Color]::White) -Height 32 -FontSize 8.5
+$script:BtnStop = New-UIButton -Text "$($script:IcoStop) Detener" -BackColor ([System.Drawing.Color]::FromArgb(239, 68, 68)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 90
 $script:BtnStop.Enabled = $false
 $startStop.Controls.Add($script:BtnStop, 1, 0)
 $ctrlCard.Controls.Add($startStop, 0, 4)
 
-$script:BtnDisconnect = New-UIButton -Text "$($script:IcoX) Desconectar y liberar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -Height 28 -FontSize 8.5
+$script:BtnDisconnect = New-UIButton -Text "$($script:IcoX) Desconectar y liberar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -Height 24 -FontSize 8 -Width 190
 $ctrlCard.Controls.Add($script:BtnDisconnect, 0, 5)
 $script:SpeedLabel = New-Object System.Windows.Forms.Label
 $script:SpeedLabel.Dock = 'Fill'
@@ -3555,22 +3579,25 @@ $speedButtons = New-Object System.Windows.Forms.TableLayoutPanel
 $speedButtons.Dock = 'Fill'
 $speedButtons.ColumnCount = 3
 $speedButtons.RowCount = 1
-[void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
-[void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 20)))
+$speedButtons.Margin = New-Object System.Windows.Forms.Padding(0)
+[void]$speedButtons.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 28)))
+[void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 40)))
+[void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 25)))
 [void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
-$script:BtnSpeed = New-UIButton -Text "Medir Internet" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$script:BtnSpeed = New-UIButton -Text "Medir Internet" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 120
 $speedButtons.Controls.Add($script:BtnSpeed, 0, 0)
-$script:BtnSpeedCancel = New-UIButton -Text "Cancelar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$script:BtnSpeedCancel = New-UIButton -Text "Cancelar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 80
 $script:BtnSpeedCancel.Enabled = $false
 $speedButtons.Controls.Add($script:BtnSpeedCancel, 1, 0)
-$script:BtnInternet = New-UIButton -Text "Internet en vivo" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8
+$script:BtnInternet = New-UIButton -Text "Internet en vivo" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 120
 $speedButtons.Controls.Add($script:BtnInternet, 2, 0)
 $ctrlCard.Controls.Add($speedButtons, 0, 7)
 $script:ChkAutoVPN = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoVPN.Text = "Auto-VPN"
 $script:ChkAutoVPN.Checked = $true
-$script:ChkAutoVPN.Dock = 'Fill'
-$script:ChkAutoVPN.AutoSize = $false
+$script:ChkAutoVPN.Dock = 'None'
+$script:ChkAutoVPN.AutoSize = $true
+$script:ChkAutoVPN.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
 $script:ChkAutoVPN.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
 $script:ChkAutoVPN.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $startStop.Controls.Add($script:ChkAutoVPN, 2, 0)
@@ -3585,29 +3612,17 @@ $logBar.AutoScroll = $false
 $logBar.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
 $logBar.Padding = New-Object System.Windows.Forms.Padding(6, 5, 6, 3)
 $root.Controls.Add($logBar, 0, 2)
-$btnSaveLog = New-UIButton -Text "$($script:IcoSave) Guardar log" -BackColor ([System.Drawing.Color]::FromArgb(16, 185, 129)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$btnSaveLog.Width = 125
-$btnSaveLog.Dock = 'None'
+$btnSaveLog = New-UIButton -Text "$($script:IcoSave) Guardar log" -BackColor ([System.Drawing.Color]::FromArgb(16, 185, 129)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 115
 $logBar.Controls.Add($btnSaveLog)
-$btnCopyLog = New-UIButton -Text "$($script:IcoCopy) Copiar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$btnCopyLog.Width = 90
-$btnCopyLog.Dock = 'None'
+$btnCopyLog = New-UIButton -Text "$($script:IcoCopy) Copiar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 80
 $logBar.Controls.Add($btnCopyLog)
-$script:BtnDiag = New-UIButton -Text "$($script:IcoInfo) Diagnóstico" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$script:BtnDiag.Width = 120
-$script:BtnDiag.Dock = 'None'
+$script:BtnDiag = New-UIButton -Text "$($script:IcoInfo) Diagnóstico" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 110
 $logBar.Controls.Add($script:BtnDiag)
-$btnClearLog = New-UIButton -Text "$($script:IcoX) Limpiar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$btnClearLog.Width = 90
-$btnClearLog.Dock = 'None'
+$btnClearLog = New-UIButton -Text "$($script:IcoX) Limpiar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 80
 $logBar.Controls.Add($btnClearLog)
-$btnFast = New-UIButton -Text "Fast.com (navegador)" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$btnFast.Width = 150
-$btnFast.Dock = 'None'
+$btnFast = New-UIButton -Text "Fast.com (navegador)" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 140
 $logBar.Controls.Add($btnFast)
-$btnCloudflare = New-UIButton -Text "Cloudflare (navegador)" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$btnCloudflare.Width = 170
-$btnCloudflare.Dock = 'None'
+$btnCloudflare = New-UIButton -Text "Cloudflare (navegador)" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 155
 $logBar.Controls.Add($btnCloudflare)
 $script:ChkAutoScroll = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoScroll.Text = "Auto-scroll"

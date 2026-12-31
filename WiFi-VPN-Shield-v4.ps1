@@ -273,7 +273,7 @@ function Get-CurrentWiFiInfo {
     }
 
     $info = [pscustomobject]@{
-        Adapter = $AdapterName; State = $null; SSID = $null; BSSID = $null
+        Adapter = $AdapterName; State = $null; SSID = $null; ProfileName = $null; BSSID = $null
         Signal = $null; Rssi = $null; Channel = $null; RadioType = $null
         IPv4 = $null; Gateway = $null; Connected = $false; LinkHealthy = $false
         SignalEstimated = $false; Error = $null; IpError = $null
@@ -301,6 +301,11 @@ function Get-CurrentWiFiInfo {
         }
         elseif ($line -match '^\s*SSID\s*:\s*(.+)$') {
             $info.SSID = $matches[1].Trim()
+        }
+        elseif ($line -match '^\s*(?:Perfil|Profile)\s*:\s*(.+)$') {
+            # La interfaz ya asociada puede identificar el perfil aunque el
+            # listado de perfiles tenga otro formato o esté incompleto.
+            $info.ProfileName = $matches[1].Trim()
         }
         elseif ($line -match '^\s*(?:AP\s+)?BSSID\s*:\s*(.+)$') {
             $info.BSSID = $matches[1].Trim()
@@ -451,12 +456,12 @@ function Find-WiFiProfile {
     $raw = Repair-NetshText -Text $raw
     if ($exitCode -ne 0) { throw "netsh wlan show profiles falló ($exitCode): $raw" }
 
-    # netsh no tiene una salida única: algunas versiones imprimirán
+    # netsh no tiene una salida única: algunas versiones imprimen
     # "All User Profile : nombre" y otras un encabezado seguido de entradas
-    # indentadas. Reconocemos ambas formas, incluidos los rótulos largos en
-    # español e inglés, sin depender de que el perfil se llame como el SSID.
+    # indentadas. Solo se leen nombres de perfiles; nunca key=clear.
     $profiles = New-Object System.Collections.Generic.List[string]
     $profileSection = $false
+    $profileLabelPattern = '(?i)^(?:all\s+user\s+profiles?|user\s+profiles?|profiles?\s+of\s+user|perfiles?\s+de\s+usuario|todos\s+los\s+perfiles?\s+de\s+usuario)(?:\s+en\s+el\s+equipo)?$'
     foreach ($line in ($raw -split "`r?`n")) {
         $trimmed = $line.Trim()
         if ($trimmed -eq "" -or $trimmed -match '^-+$') { continue }
@@ -469,9 +474,19 @@ function Find-WiFiProfile {
             if ($value -ne "" -and -not $profiles.Contains($value)) { [void]$profiles.Add($value) }
             continue
         }
-        # En español el encabezado puede ser "Perfiles de usuario en el equipo"
-        # y las entradas van indentadas. Se admite también ':' dentro del nombre.
-        if ($line -match '^\s+\S' -and ($profileSection -or $trimmed -notmatch ':')) {
+        # Reconocemos etiquetas completas en español e inglés. Si el encabezado
+        # ya está activo, una entrada indentada se toma completa para admitir
+        # también dos puntos dentro del nombre del perfil.
+        if ($parts.Count -eq 2 -and $value -ne "" -and $label -match $profileLabelPattern) {
+            if (-not $profiles.Contains($value)) { [void]$profiles.Add($value) }
+            $profileSection = $true
+            continue
+        }
+        if ($line -match '^\s+\S' -and $profileSection) {
+            if (-not $profiles.Contains($trimmed)) { [void]$profiles.Add($trimmed) }
+            continue
+        }
+        if ($line -match '^\s+\S' -and $parts.Count -eq 1) {
             $profileSection = $true
             if (-not $profiles.Contains($trimmed)) { [void]$profiles.Add($trimmed) }
             continue
@@ -510,6 +525,24 @@ function Find-WiFiProfile {
                 break
             }
         }
+    }
+    # Si el SSID ya está asociado, netsh show interfaces puede exponer el
+    # perfil actual incluso cuando el listado anterior no fue reconocido.
+    # Es un fallback de solo lectura y no exporta la clave Wi-Fi.
+    try {
+        $currentAdapter = Get-WiFiAdapter
+        if ($null -ne $currentAdapter) {
+            $currentForProfile = Get-CurrentWiFiInfo -AdapterName ([string]$currentAdapter.Name)
+            $currentSSID = [string](Get-PayloadValue -Payload $currentForProfile -Name 'SSID')
+            $currentProfile = [string](Get-PayloadValue -Payload $currentForProfile -Name 'ProfileName')
+            if ($currentSSID -ceq $SSID -and -not [string]::IsNullOrWhiteSpace($currentProfile)) {
+                Write-WorkerLog "Perfil actual recuperado de la interfaz para '$SSID'." "INFO"
+                return $currentProfile
+            }
+        }
+    }
+    catch {
+        Write-WorkerLog "No se pudo recuperar el perfil actual desde la interfaz: $($_.Exception.Message)" "WARN"
     }
     return $null
 }
@@ -571,6 +604,15 @@ function Connect-ToTarget {
     }
 
     $beforeConnect = Get-CurrentWiFiInfo -AdapterName $AdapterName
+    if (-not $profileFound -and $null -ne $beforeConnect -and
+        $beforeConnect.SSID -ceq $SSID) {
+        $currentProfile = [string](Get-PayloadValue -Payload $beforeConnect -Name 'ProfileName')
+        if (-not [string]::IsNullOrWhiteSpace($currentProfile)) {
+            $ProfileName = $currentProfile
+            $profileFound = $true
+            Write-WorkerLog "Perfil recuperado de la conexión actual: '$ProfileName'." "INFO"
+        }
+    }
     # Si ya hay una conexión válida al SSID seleccionado, no es necesario
     # desconectarla ni solicitar nuevamente las credenciales a Windows.
     if (-not $ForceReconnect -and $null -ne $beforeConnect -and $beforeConnect.Connected -and $beforeConnect.SSID -ceq $SSID -and $beforeConnect.LinkHealthy) {
@@ -777,9 +819,11 @@ function Invoke-AutoWorkflow {
             continue
         }
         $connectionInternet = Get-PayloadValue -Payload $connection -Name 'InternetOnline'
-        if ($null -eq $connectionInternet -or -not [bool]$connectionInternet) {
-            [void]$errors.Add("$($candidate.SSID): Wi-Fi asociado, pero sin acceso a Internet")
-            continue
+        $internetOnline = ($null -ne $connectionInternet -and [bool]$connectionInternet)
+        if (-not $internetOnline) {
+            # Wi-Fi y Internet son estados independientes. Un enlace asociado
+            # debe permitir iniciar la vigilancia aunque HTTP esté caído.
+            Write-WorkerLog "Wi-Fi asociado a '$($candidate.SSID)', pero Internet no está confirmado." "WARN"
         }
 
         $optimization = $null
@@ -790,12 +834,13 @@ function Invoke-AutoWorkflow {
             Write-WorkerLog "La conexión funcionó, pero la optimización no se completó: $optimizationError" "WARN"
         }
         $message = "Conexión automática completada en '$($candidate.SSID)'."
+        if (-not $internetOnline) { $message += " Wi-Fi asociado, pero Internet no está confirmado." }
         if ($null -ne $optimizationError) { $message += " Optimización pendiente: $optimizationError" }
         return [pscustomobject]@{
             Success = $true; SSID = [string]$candidate.SSID; ProfileName = [string]$candidate.ProfileName
             AdapterName = [string]$AdapterName; Signal = [int]$candidate.Signal
             LockApplied = [bool]$connection.LockApplied; Current = $connection.Current
-            InternetOnline = [bool](Get-PayloadValue -Payload $connection -Name 'InternetOnline')
+            InternetOnline = $internetOnline
             InternetSource = [string](Get-PayloadValue -Payload $connection -Name 'InternetSource')
             InternetMessage = [string](Get-PayloadValue -Payload $connection -Name 'InternetMessage')
             Optimization = $optimization; OptimizationError = $optimizationError
@@ -880,8 +925,19 @@ function Get-VPNEndpointDetails {
 
 function Get-LinkStatistics {
     param([string]$AdapterName)
-    $adapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue
-    $stats = Get-NetAdapterStatistics -Name $AdapterName -ErrorAction SilentlyContinue
+    $adapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+    $stats = $null
+    if ($null -ne $adapter) {
+        try {
+            # El pipeline usa el InterfaceIndex del adaptador ya seleccionado;
+            # evita depender de una resolución ambigua del nombre localizado.
+            $stats = $adapter | Get-NetAdapterStatistics -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+        catch { $stats = $null }
+    }
+    if ($null -eq $stats) {
+        try { $stats = Get-NetAdapterStatistics -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $stats = $null }
+    }
     $linkMbps = 0.0
     if ($null -ne $adapter) {
         $match = [regex]::Match([string]$adapter.LinkSpeed, '(\d+(?:[.,]\d+)?)')
@@ -890,15 +946,18 @@ function Get-LinkStatistics {
             $linkMbps = [double]::Parse($linkText, [Globalization.CultureInfo]::InvariantCulture)
         }
     }
+    $receivedValue = Get-PayloadValue -Payload $stats -Name 'ReceivedBytes'
+    $sentValue = Get-PayloadValue -Payload $stats -Name 'SentBytes'
+    $statsAvailable = ($null -ne $receivedValue -and $null -ne $sentValue)
     $received = [long]0
     $sent = [long]0
-    if ($null -ne $stats) {
-        $received = [long]$stats.ReceivedBytes
-        $sent = [long]$stats.SentBytes
+    if ($statsAvailable) {
+        $received = [long]$receivedValue
+        $sent = [long]$sentValue
     }
     return [pscustomobject]@{
         LinkMbps = $linkMbps; RxBytes = $received; TxBytes = $sent; Timestamp = [DateTime]::UtcNow
-        StatsAvailable = ($null -ne $stats)
+        StatsAvailable = $statsAvailable
     }
 }
 
@@ -946,6 +1005,7 @@ function Test-InternetConnectivity {
         [pscustomobject]@{ Url = "https://connectivitycheck.gstatic.com/generate_204"; Kind = "204" },
         [pscustomobject]@{ Url = "https://www.msftconnecttest.com/connecttest.txt"; Kind = "text" }
     )
+    $errors = New-Object System.Collections.Generic.List[string]
     foreach ($endpoint in $endpoints) {
         $request = $null
         $response = $null
@@ -976,16 +1036,34 @@ function Test-InternetConnectivity {
                         Message = "Internet alcanzable"; CheckedAt = [DateTime]::UtcNow
                     }
                 }
+                [void]$errors.Add("$($endpoint.Url) -> respuesta no esperada")
+            }
+            else {
+                [void]$errors.Add("$($endpoint.Url) -> HTTP $statusCode")
             }
         }
-        catch { }
+        catch {
+            $errorText = [string]$_.Exception.Message
+            try {
+                $webException = $_.Exception -as [System.Net.WebException]
+                if ($null -ne $webException -and $null -ne $webException.Response) {
+                    $errorStatus = [int]$webException.Response.StatusCode
+                    $errorText += " (HTTP $errorStatus)"
+                    if ($null -eq $response) { $webException.Response.Dispose() }
+                }
+            }
+            catch { }
+            [void]$errors.Add("$($endpoint.Url) -> $errorText")
+        }
         finally {
             if ($null -ne $reader) { $reader.Dispose() }
             if ($null -ne $response) { $response.Dispose() }
         }
     }
+    $message = "No se pudo confirmar acceso a Internet"
+    if ($errors.Count -gt 0) { $message += ". Detalle: $($errors.ToArray() -join ' | ')" }
     return [pscustomobject]@{
-        Online = $false; Source = ""; Message = "No se pudo confirmar acceso a Internet"
+        Online = $false; Source = ""; Message = $message
         CheckedAt = [DateTime]::UtcNow
     }
 }
@@ -1534,7 +1612,7 @@ function Invoke-Diagnostic {
 
     $current = Get-CurrentWiFiInfo -AdapterName $AdapterName
     if (-not [string]::IsNullOrWhiteSpace($current.Error)) { Write-WorkerLog $current.Error "ERROR" }
-    Write-WorkerLog "WLAN: Connected=$($current.Connected) | Healthy=$($current.LinkHealthy) | SSID='$($current.SSID)' | Señal=$($current.Signal)% | RSSI=$($current.Rssi) | Canal=$($current.Channel)" "INFO"
+    Write-WorkerLog "WLAN: Connected=$($current.Connected) | Healthy=$($current.LinkHealthy) | SSID='$($current.SSID)' | Perfil='$($current.ProfileName)' | Señal=$($current.Signal)% | RSSI=$($current.Rssi) | Canal=$($current.Channel)" "INFO"
     Write-WorkerLog "IP: $($current.IPv4) | Gateway: $($current.Gateway) | BSSID: $($current.BSSID)" "INFO"
 
     $vpnAdapters = @(Get-VPNAdapters)
@@ -1545,6 +1623,17 @@ function Invoke-Diagnostic {
     $raw = & netsh wlan show interfaces 2>&1 | Out-String
     $raw = Repair-NetshText -Text $raw
     foreach ($line in ($raw -split "`r?`n")) { Write-WorkerLog "  $line" "INFO" }
+    # show profiles no incluye key=clear: sirve para verificar las etiquetas
+    # reales sin exportar ni registrar la clave Wi-Fi.
+    $profileRaw = & netsh wlan show profiles 2>&1 | Out-String
+    $profileRaw = Repair-NetshText -Text $profileRaw
+    foreach ($line in ($profileRaw -split "`r?`n")) { Write-WorkerLog "  $line" "INFO" }
+    $connectivity = $null
+    try { $connectivity = Test-InternetConnectivity }
+    catch { Write-WorkerLog "No se pudo ejecutar la comprobación HTTP: $($_.Exception.Message)" "WARN" }
+    if ($null -ne $connectivity) {
+        Write-WorkerLog "Internet: Online=$($connectivity.Online) | $($connectivity.Message)" "INFO"
+    }
     return [pscustomobject]@{ Current = $current; Message = "Diagnóstico generado." }
 }
 
@@ -1573,116 +1662,126 @@ function Invoke-SpeedTest {
         )
     }
 
-    Add-Type -AssemblyName System.Net.Http
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-    $client = $null
+    # HttpWebRequest usa el proxy del sistema y el mismo mecanismo de red que
+    # ya funciona en Test-InternetConnectivity. No se suplantan cabeceras de
+    # navegador ni se eluden restricciones de los servidores de medición.
+    try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 } catch { }
     $lastError = ""
-    try {
-        $handler = New-Object System.Net.Http.HttpClientHandler
-        $client = [System.Net.Http.HttpClient]::new($handler)
-        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
-        $client.MaxResponseContentBufferSize = $MaxBytes
-        foreach ($url in $Urls) {
-            $response = $null
-            $stream = $null
-            try {
-                $client.DefaultRequestHeaders.Referrer = $null
-                [void]$client.DefaultRequestHeaders.UserAgent.Clear()
-                [void]$client.DefaultRequestHeaders.UserAgent.ParseAdd('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36')
-                if ($url -like 'https://speed.cloudflare.com/*') {
-                    $client.DefaultRequestHeaders.Referrer = [System.Uri]'https://speed.cloudflare.com/'
-                }
+    foreach ($url in $Urls) {
+        $request = $null
+        $response = $null
+        $stream = $null
+        try {
+            $request = [System.Net.HttpWebRequest]::Create([string]$url)
+            $request.Method = "GET"
+            $request.Timeout = [int]($TimeoutSeconds * 1000)
+            $request.ReadWriteTimeout = [int]($TimeoutSeconds * 1000)
+            $request.AllowAutoRedirect = $true
+            $request.AutomaticDecompression = [System.Net.DecompressionMethods]::None
+            $request.UserAgent = "WiFi-VPN-Shield/4.0"
+            $request.PreAuthenticate = $false
 
-                $watch = [System.Diagnostics.Stopwatch]::StartNew()
-                $response = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-                if (-not $response.IsSuccessStatusCode) {
-                    $lastError = if ([string]::IsNullOrWhiteSpace($lastError)) { "$url -> $($response.StatusCode)" } else { "$lastError | $url -> $($response.StatusCode)" }
-                    continue
-                }
-                if ($null -eq $response.Content) { throw "La respuesta HTTP no contiene cuerpo." }
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $response = $request.GetResponse()
+            $statusCode = [int]$response.StatusCode
+            if ($statusCode -lt 200 -or $statusCode -ge 300) {
+                $lastError = if ([string]::IsNullOrWhiteSpace($lastError)) { "$url -> HTTP $statusCode" } else { "$lastError | $url -> HTTP $statusCode" }
+                continue
+            }
 
-                $requiredMinimum = [long]$MinimumBytes
-                $bytesMatch = [regex]::Match($url, '[?&]bytes=(\d+)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-                if ($bytesMatch.Success) {
-                    $requiredMinimum = [math]::Max($requiredMinimum, [long]$bytesMatch.Groups[1].Value)
-                }
-                if ($requiredMinimum -gt $MaxBytes) { throw "El tamaño solicitado supera el límite de medición." }
+            $requiredMinimum = [long]$MinimumBytes
+            $bytesMatch = [regex]::Match($url, '[?&]bytes=(\d+)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($bytesMatch.Success) {
+                $requiredMinimum = [math]::Max($requiredMinimum, [long]$bytesMatch.Groups[1].Value)
+            }
+            if ($requiredMinimum -gt $MaxBytes) { throw "El tamaño solicitado supera el límite de medición." }
 
-                $expectedBytes = $response.Content.Headers.ContentLength
-                if ($null -ne $expectedBytes -and $expectedBytes.HasValue) {
-                    if ($expectedBytes.Value -lt $requiredMinimum) {
-                        throw "Respuesta demasiado pequeña (${expectedBytes.Value} bytes); no es una medición válida."
-                    }
-                    if ($expectedBytes.Value -gt $MaxBytes) {
-                        throw "Respuesta superior al límite de medición (${expectedBytes.Value} bytes)."
-                    }
+            $contentType = [string]$response.ContentType
+            if ($contentType -match 'text/html|application/json|text/plain') {
+                throw "La respuesta HTTP no es un archivo de prueba ($contentType)."
+            }
+            $expectedBytes = [long]$response.ContentLength
+            if ($expectedBytes -gt 0) {
+                if ($expectedBytes -lt $requiredMinimum) {
+                    throw "Respuesta demasiado pequeña ($expectedBytes bytes); no es una medición válida."
                 }
-                $contentType = if ($null -ne $response.Content.Headers.ContentType) { [string]$response.Content.Headers.ContentType } else { "" }
-                if ($contentType -match 'text/html|application/json|text/plain') {
-                    throw "La respuesta HTTP no es un archivo de prueba ($contentType)."
-                }
-
-                # Leer por bloques evita guardar toda la descarga en memoria y
-                # evita incluir una bufferización posterior en el tiempo medido.
-                $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-                $buffer = [byte[]]::new(65536)
-                $total = [long]0
-                while ($true) {
-                    $read = $stream.Read($buffer, 0, $buffer.Length)
-                    if ($read -le 0) { break }
-                    if ($total -eq 0) {
-                        $previewLength = [int][Math]::Min([int]$read, 32)
-                        $preview = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $previewLength)
-                        if ($preview -match '(?i)forbidden|access denied|<!doctype|<html') {
-                            throw "La respuesta es un error HTML/texto, no una medición."
-                        }
-                    }
-                    $total += [long]$read
-                    if ($total -gt $MaxBytes) { throw "La descarga superó el límite de $MaxBytes bytes." }
-                }
-                $watch.Stop()
-                $elapsedSeconds = [double]$watch.Elapsed.TotalSeconds
-
-                if ($null -ne $expectedBytes -and $expectedBytes.HasValue -and $expectedBytes.Value -gt 0 -and $total -ne $expectedBytes.Value) {
-                    throw "Descarga incompleta: se recibieron $total de $($expectedBytes.Value) bytes."
-                }
-                if ($total -lt $requiredMinimum) {
-                    throw "Respuesta demasiado pequeña o incompleta ($total bytes); se esperaba al menos $requiredMinimum."
-                }
-                if ($elapsedSeconds -le 0) { throw "Tiempo de medición no válido." }
-
-                $mbps = ([double]$total * 8.0 / $elapsedSeconds) / 1000000.0
-                $kilobytesPerSecond = ([double]$total / 1024.0) / $elapsedSeconds
-                $roundedMbps = [math]::Round($mbps, 2)
-                if ($roundedMbps -le 0) { throw "Velocidad calculada no válida ($roundedMbps Mbps)." }
-                $sourceName = if ($url -like '*fast.com*') { 'Fast.com' }
-                    elseif ($url -like '*cloudflare*') { 'Cloudflare' }
-                    elseif ($url -like '*proof.ovh.net*') { 'OVH' }
-                    elseif ($url -like '*cachefly*') { 'Cachefly' }
-                    else { $url }
-                if (-not $Quiet) {
-                    Write-WorkerLog "Descarga '$url': $total bytes en $([math]::Round($elapsedSeconds, 3)) s = $roundedMbps Mbps." "INFO"
-                }
-                return [pscustomobject]@{
-                    Success = $true; Url = $url; Source = $sourceName; Bytes = $total; Seconds = $elapsedSeconds
-                    Mbps = $roundedMbps; KilobytesPerSecond = [math]::Round($kilobytesPerSecond, 2)
-                    MeasuredAt = (Get-Date).ToString('o')
-                    Message = "Medición completada: $roundedMbps Mbps ($total bytes)."
+                if ($expectedBytes -gt $MaxBytes) {
+                    throw "Respuesta superior al límite de medición ($expectedBytes bytes)."
                 }
             }
-            catch {
-                $lastError = if ([string]::IsNullOrWhiteSpace($lastError)) { "$url -> $($_.Exception.Message)" } else { "$lastError | $url -> $($_.Exception.Message)" }
+
+            # Leer por bloques evita guardar toda la descarga en memoria y mide
+            # los bytes realmente recibidos, sin incluir una bufferización posterior.
+            $stream = $response.GetResponseStream()
+            $buffer = [byte[]]::new(65536)
+            $total = [long]0
+            while ($true) {
+                $read = $stream.Read($buffer, 0, $buffer.Length)
+                if ($watch.Elapsed.TotalSeconds -gt $TimeoutSeconds) {
+                    throw "La descarga superó el tiempo límite de $TimeoutSeconds segundos."
+                }
+                if ($read -le 0) { break }
+                if ($total -eq 0) {
+                    $previewLength = [int][Math]::Min([int]$read, 32)
+                    $preview = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $previewLength)
+                    if ($preview -match '(?i)forbidden|access denied|<!doctype|<html') {
+                        throw "La respuesta es un error HTML/texto, no una medición."
+                    }
+                }
+                $total += [long]$read
+                if ($total -gt $MaxBytes) { throw "La descarga superó el límite de $MaxBytes bytes." }
             }
-            finally {
-                if ($null -ne $stream) { $stream.Dispose() }
-                if ($null -ne $response) { $response.Dispose() }
+            $watch.Stop()
+            $elapsedSeconds = [double]$watch.Elapsed.TotalSeconds
+
+            if ($expectedBytes -gt 0 -and $total -ne $expectedBytes) {
+                throw "Descarga incompleta: se recibieron $total de $expectedBytes bytes."
+            }
+            if ($total -lt $requiredMinimum) {
+                throw "Respuesta demasiado pequeña o incompleta ($total bytes); se esperaba al menos $requiredMinimum."
+            }
+            if ($elapsedSeconds -le 0) { throw "Tiempo de medición no válido." }
+
+            $mbps = ([double]$total * 8.0 / $elapsedSeconds) / 1000000.0
+            $kilobytesPerSecond = ([double]$total / 1024.0) / $elapsedSeconds
+            $roundedMbps = [math]::Round($mbps, 2)
+            if ($roundedMbps -le 0) { throw "Velocidad calculada no válida ($roundedMbps Mbps)." }
+            $sourceName = if ($url -like '*fast.com*') { 'Fast.com' }
+                elseif ($url -like '*cloudflare*') { 'Cloudflare' }
+                elseif ($url -like '*proof.ovh.net*') { 'OVH' }
+                elseif ($url -like '*cachefly*') { 'Cachefly' }
+                else { $url }
+            if (-not $Quiet) {
+                Write-WorkerLog "Descarga '$url': $total bytes en $([math]::Round($elapsedSeconds, 3)) s = $roundedMbps Mbps." "INFO"
+            }
+            return [pscustomobject]@{
+                Success = $true; Url = $url; Source = $sourceName; Bytes = $total; Seconds = $elapsedSeconds
+                Mbps = $roundedMbps; KilobytesPerSecond = [math]::Round($kilobytesPerSecond, 2)
+                MeasuredAt = (Get-Date).ToString('o')
+                Message = "Medición completada: $roundedMbps Mbps ($total bytes)."
             }
         }
-        return [pscustomobject]@{ Success = $false; Message = "No se pudo completar la medición. $lastError" }
+        catch {
+            $errorText = [string]$_.Exception.Message
+            # Conservar el código HTTP si WebException lo trae en la respuesta;
+            # no se serializa el objeto ni sus credenciales o cabeeceras.
+            try {
+                $webException = $_.Exception -as [System.Net.WebException]
+                if ($null -ne $webException -and $null -ne $webException.Response) {
+                    $errorStatus = [int]$webException.Response.StatusCode
+                    $errorText += " (HTTP $errorStatus)"
+                    if ($null -eq $response) { $webException.Response.Dispose() }
+                }
+            }
+            catch { }
+            $lastError = if ([string]::IsNullOrWhiteSpace($lastError)) { "$url -> $errorText" } else { "$lastError | $url -> $errorText" }
+        }
+        finally {
+            if ($null -ne $stream) { $stream.Dispose() }
+            if ($null -ne $response) { $response.Dispose() }
+        }
     }
-    finally {
-        if ($null -ne $client) { $client.Dispose() }
-    }
+    return [pscustomobject]@{ Success = $false; Message = "No se pudo completar la medición. $lastError" }
 }
 
 function Start-InternetMonitorWorker {
@@ -1815,14 +1914,25 @@ function Start-MonitorWorker {
     # el SSID actual y su perfil desde Windows. Esto es un fallback defensivo; el
     # transporte corregido debería recibir estos valores directamente.
     $recoveredMonitorPayload = $false
-    if ([string]::IsNullOrWhiteSpace($SSID)) {
+    $currentForMonitor = $null
+    if ([string]::IsNullOrWhiteSpace($SSID) -or [string]::IsNullOrWhiteSpace($ProfileName)) {
         $currentForMonitor = Get-CurrentWiFiInfo -AdapterName $AdapterName
+    }
+    if ([string]::IsNullOrWhiteSpace($SSID)) {
         if ($null -ne $currentForMonitor -and -not [string]::IsNullOrWhiteSpace($currentForMonitor.SSID)) {
             $SSID = [string]$currentForMonitor.SSID
             $recoveredMonitorPayload = $true
         }
     }
     if ([string]::IsNullOrWhiteSpace($SSID)) { throw "No se pudo determinar el SSID para iniciar la vigilancia." }
+    if ([string]::IsNullOrWhiteSpace($ProfileName) -and $null -ne $currentForMonitor -and
+        $currentForMonitor.SSID -ceq $SSID) {
+        $currentProfile = [string](Get-PayloadValue -Payload $currentForMonitor -Name 'ProfileName')
+        if (-not [string]::IsNullOrWhiteSpace($currentProfile)) {
+            $ProfileName = $currentProfile
+            $recoveredMonitorPayload = $true
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($ProfileName)) {
         $ProfileName = Find-WiFiProfile -SSID $SSID
         if (-not [string]::IsNullOrWhiteSpace($ProfileName)) { $recoveredMonitorPayload = $true }
@@ -1849,6 +1959,7 @@ function Start-MonitorWorker {
     $lastVpnRecovery = [DateTime]::MinValue
     $lastState = "Starting"
     $lastErrorLog = [DateTime]::MinValue
+    $lastStatsErrorLog = [DateTime]::MinValue
     $internetOnline = $false
     $internetSource = ""
     $internetMessage = "Comprobando acceso a Internet..."
@@ -1867,12 +1978,20 @@ function Start-MonitorWorker {
             $currentSignalValue = if ($null -eq $current.Signal) { 0 } else { [int]$current.Signal }
             $stats = $null
             try { $stats = Get-LinkStatistics -AdapterName $AdapterName } catch { }
+            $statsAvailable = ($null -ne $stats -and [bool](Get-PayloadValue -Payload $stats -Name 'StatsAvailable'))
+            if (-not $statsAvailable) {
+                $previousStats = $null
+                if (((Get-Date) - $lastStatsErrorLog).TotalSeconds -ge 30) {
+                    Write-WorkerLog "Windows no expone los contadores RX/TX del adaptador '$AdapterName'; se mostrarán '--' hasta disponer de dos muestras válidas." "WARN"
+                    $lastStatsErrorLog = Get-Date
+                }
+            }
             $rxMbps = 0.0
             $txMbps = 0.0
             $linkMbps = 0.0
             $wifiRateValid = $false
-            if ($null -ne $stats) {
-                $linkMbps = [double]$stats.LinkMbps
+            if ($null -ne $stats) { $linkMbps = [double]$stats.LinkMbps }
+            if ($statsAvailable) {
                 $wifiRates = Get-AdapterRateDelta -Current $stats -Previous $previousStats
                 $rxMbps = [double]$wifiRates.RxMbps
                 $txMbps = [double]$wifiRates.TxMbps
@@ -1916,11 +2035,15 @@ function Start-MonitorWorker {
                 $previousVpnName = $vpnName
                 try {
                     $vpnStats = Get-LinkStatistics -AdapterName $vpnName
-                    $vpnRates = Get-AdapterRateDelta -Current $vpnStats -Previous $previousVpnStats
-                    $vpnRxMbps = [double]$vpnRates.RxMbps
-                    $vpnTxMbps = [double]$vpnRates.TxMbps
-                    $vpnRateValid = [bool]$vpnRates.Valid
-                    $previousVpnStats = $vpnStats
+                    $vpnStatsAvailable = ($null -ne $vpnStats -and [bool](Get-PayloadValue -Payload $vpnStats -Name 'StatsAvailable'))
+                    if ($vpnStatsAvailable) {
+                        $vpnRates = Get-AdapterRateDelta -Current $vpnStats -Previous $previousVpnStats
+                        $vpnRxMbps = [double]$vpnRates.RxMbps
+                        $vpnTxMbps = [double]$vpnRates.TxMbps
+                        $vpnRateValid = [bool]$vpnRates.Valid
+                        $previousVpnStats = $vpnStats
+                    }
+                    else { $previousVpnStats = $null }
                 }
                 catch {
                     $previousVpnStats = $null
@@ -2475,6 +2598,7 @@ $script:InternetText = "Internet ↓: sin medir"
 $script:SpeedTestText = "Prueba: sin medir"
 $script:AutoStarted = $false
 $script:AutoPendingStart = $false
+$script:MonitorPendingStart = $false
 $script:AutoCompleted = $false
 $script:AutoScanPending = $false
 $script:StartupScanSucceeded = $false
@@ -2967,7 +3091,9 @@ function Update-ControlState {
         $script:BtnAddNetwork.Enabled = (-not $actionBusy -and -not $script:CredentialDialogOpen -and $null -ne $script:ListNetworks.SelectedItem)
     }
     if ($null -ne $script:ChkAutoRoam) { $script:ChkAutoRoam.Enabled = -not $script:CredentialDialogOpen }
-    $script:BtnStart.Enabled = (-not $actionBusy -and -not $script:Monitoring -and (-not [string]::IsNullOrWhiteSpace($script:TargetProfile)))
+    # El worker puede recuperar el perfil desde la interfaz actual. No bloquear
+    # la vigilancia en la UI si el payload todavía no tiene ProfileName.
+    $script:BtnStart.Enabled = (-not $actionBusy -and -not $script:Monitoring -and (-not [string]::IsNullOrWhiteSpace($script:TargetSSID)))
     $script:BtnStop.Enabled = $script:Monitoring
     $script:BtnSpeed.Enabled = -not $actionBusy
     $script:BtnSpeedCancel.Enabled = $speedRunning
@@ -3685,6 +3811,7 @@ function Handle-BackgroundResult {
         }
         if (-not $resultSuccess) {
             $script:AutoPendingStart = $false
+            $script:MonitorPendingStart = $false
             $script:AutoCompleted = $true
             Update-StatusUI -MainText "$($script:IcoX) ERROR EN CONFIGURACIÓN AUTOMÁTICA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $resultMessage
             Write-Log -Message $resultMessage -Level "ERROR"
@@ -3729,6 +3856,7 @@ function Handle-BackgroundResult {
     }
 
     if (-not $resultSuccess) {
+        if ($action -eq "Connect") { $script:MonitorPendingStart = $false }
         $resultLogLevel = if ($action -eq "DeepRepair") { "WARN" } else { "ERROR" }
         Write-Log -Message $resultMessage -Level $resultLogLevel
         $credentialFlow = ($script:ResumeMonitoringAfterConnect -or $script:ResumeInternetAfterConnect)
@@ -3809,6 +3937,15 @@ function Handle-BackgroundResult {
         # aparece primero porque el escaneo ya está ordenado por señal.
         if ($selectedIndex -lt 0 -and $networkCount -gt 0) { $selectedIndex = 0 }
         $script:ListNetworks.SelectedIndex = $selectedIndex
+        $scanCurrent = Get-PayloadValue -Payload $data -Name 'Current'
+        $scanSSID = [string](Get-PayloadValue -Payload $scanCurrent -Name 'SSID')
+        $scanProfile = [string](Get-PayloadValue -Payload $scanCurrent -Name 'ProfileName')
+        if (-not [string]::IsNullOrWhiteSpace($scanSSID)) {
+            if ([string]::IsNullOrWhiteSpace($script:TargetSSID)) { $script:TargetSSID = $scanSSID }
+            if ($script:TargetSSID -ceq $scanSSID -and -not [string]::IsNullOrWhiteSpace($scanProfile)) {
+                $script:TargetProfile = $scanProfile
+            }
+        }
         Write-Log "Escaneo completado: $networkCount red(es) visible(s)." "SUCCESS"
         if ($script:AutoScanPending) { $script:StartupScanSucceeded = $true }
         if (-not $script:Monitoring) {
@@ -3816,8 +3953,6 @@ function Handle-BackgroundResult {
                 Update-StatusUI -MainText "$($script:IcoX) NO HAY ADAPTADOR WI-FI" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Conecta el adaptador MediaTek y refresca"
             }
             else {
-                $scanCurrent = Get-PayloadValue -Payload $data -Name 'Current'
-                $scanSSID = [string](Get-PayloadValue -Payload $scanCurrent -Name 'SSID')
                 $connectionStateText = Get-ConnectionStateText
                 if ($script:WifiAssociated -and $script:LinkHealthy -and $script:InternetReachable) {
                     Update-StatusUI -MainText "$($script:IcoOk) WI-FI + INTERNET: $scanSSID" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "$connectionStateText | Selecciona otra red si lo deseas"
@@ -3842,6 +3977,10 @@ function Handle-BackgroundResult {
         $currentAdapter = [string](Get-PayloadValue -Payload $current -Name 'Adapter')
         if (-not [string]::IsNullOrWhiteSpace($currentSSID)) { $script:TargetSSID = $currentSSID }
         if (-not [string]::IsNullOrWhiteSpace($currentAdapter)) { $script:AdapterName = $currentAdapter }
+        # Después de retirarse el trabajo Connect se puede iniciar el monitor
+        # sin solaparse con la conexión; el worker completa ProfileName si falta.
+        $script:MonitorPendingStart = (-not [string]::IsNullOrWhiteSpace($script:TargetSSID) -and
+            $script:WifiAssociated -and $script:LinkHealthy)
         $lockApplied = [bool](Get-PayloadValue -Payload $data -Name 'LockApplied')
         $connectionStateText = Get-ConnectionStateText
         $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
@@ -4054,6 +4193,13 @@ function Check-BackgroundJobs {
                 }
                 else { $script:AutoPendingStart = $false }
             }
+            if ($name -eq 'Connect') {
+                if ($script:MonitorPendingStart -and $terminalState -eq 'Completed') {
+                    $script:MonitorPendingStart = $false
+                    Start-Monitoring
+                }
+                else { $script:MonitorPendingStart = $false }
+            }
         }
     }
     Update-GraphSummary
@@ -4112,6 +4258,7 @@ function Refresh-NetworkList {
 
 function Stop-Monitoring {
     $script:Monitoring = $false
+    $script:MonitorPendingStart = $false
     $script:MonitorState = "Idle"
     $script:VpnSampleValid = $false
     $script:VpnRateValid = $false
@@ -4135,8 +4282,8 @@ function Stop-Monitoring {
 }
 
 function Start-Monitoring {
-    if ([string]::IsNullOrWhiteSpace($script:TargetSSID) -or [string]::IsNullOrWhiteSpace($script:TargetProfile)) {
-        Write-Log "Primero conecta y bloquea una red desde la lista." "WARN"
+    if ([string]::IsNullOrWhiteSpace($script:TargetSSID)) {
+        Write-Log "Primero selecciona o conecta una red desde la lista." "WARN"
         return
     }
     if ($script:Monitoring) { return }

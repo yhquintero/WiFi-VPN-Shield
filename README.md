@@ -17,6 +17,9 @@ Al abrir la ventana se inicia automáticamente el siguiente proceso:
 4. Aplica la optimización equilibrada con copia de seguridad.
 5. Inicia la vigilancia de Wi-Fi/VPN y la medición periódica de Internet.
 
+El refresco inicial se ejecuta como una tarea `Scan` independiente y, cuando termina
+correctamente, continúa con el flujo `Auto`; las dos tareas no se solapan.
+
 Si no hay una red con perfil guardado, el programa lo indica y no intenta adivinar
 credenciales. La opción **Red sin perfil** permite autorizar la introducción de la
 contraseña y crear el perfil mediante Windows.
@@ -42,11 +45,13 @@ la VPN; no se garantiza una conexión permanente.
 
 ### Transporte de workers
 
-Los trabajos usan `Start-Job -FilePath` con un único argumento `Modo|base64:...`.
-El parser inicial separa `Mode` y payload antes de decodificar JSON; así PowerShell 5.1
-no pierde el segundo argumento. No se genera un scriptblock en runtime ni se interpola
-JSON en código. El worker también admite una decodificación JSON adicional si
-PowerShell deserializa el objeto como texto y rechaza escalares o arrays como payload.
+Los trabajos usan `Start-Job -FilePath` con un único argumento `v1:Base64(Mode|base64:...)`.
+El paquete externo no contiene `|` ni otros metacaracteres de shell; el parser inicial
+lo decodifica y separa `Mode` y payload antes de decodificar JSON. También admite el
+formato anterior `Modo|base64:...` y parámetros normales. No se genera un scriptblock
+en runtime ni se interpola JSON en código. El worker admite una decodificación JSON
+adicional si PowerShell deserializa el objeto como texto y rechaza escalares o arrays
+como payload.
 Los payloads con campos `Password`, `Passphrase`, `Credentials`, `SharedKey` o
 `KeyMaterial` se rechazan. El diagnóstico muestra tipo, claves, SSID y perfil, pero
 nunca el contenido completo ni la cadena Base64.
@@ -110,9 +115,12 @@ En ese equipo, con sesión de administrador:
 
 1. Ejecuta `.\WiFi-VPN-Shield-v4.ps1` desde `D:\Proyectos\Github\WiFi-VPN-Shield` con
    Windows PowerShell 5.1 y repite con PowerShell 7.
-2. Confirma que el registro muestra las claves `SSID`, `ProfileName` y `AdapterName`
-   recibidas por el worker, `transporteCodificado=True` y sin el antiguo objeto con
-   solo `Length` ni `JSON=2` como payload predeterminado.
+2. Confirma que el log muestra `Script cargado` con la ruta de este archivo,
+   `Refresco inicial de conexiones Wi-Fi iniciado` y, en el worker,
+   `transporte=v1` y `transporteCodificado=True`. Debe mostrar las claves `SSID`,
+   `ProfileName` y `AdapterName`, sin el antiguo `tipo=System.String; claves=[Length]`.
+   Para `Scan`, un payload vacío `{}` es válido si se recibe como objeto; `JSON=2`
+   por sí solo no indica fallo.
 3. Con dos redes conocidas, comprueba la reconexión ante falla y el cambio preventivo
    cuando aparece una alternativa claramente mejor.
 4. Prueba una red sin perfil: cancelar no crea perfil; autorizar guarda el perfil en

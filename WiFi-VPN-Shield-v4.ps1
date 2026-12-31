@@ -30,20 +30,40 @@ param(
     [string]$Payload = "{}"
 )
 
-# Un único argumento "Modo|base64:..." evita depender de la deserialización
-# de varios argumentos en workers. El separador se busca como texto, sin
-# interpretar el JSON ni registrar su contenido.
-if (-not [string]::IsNullOrWhiteSpace($Mode) -and $Mode.Contains('|')) {
-    $separatorIndex = $Mode.IndexOf('|')
-    if ($separatorIndex -gt 0) {
-        $candidateMode = $Mode.Substring(0, $separatorIndex)
-        $candidatePayload = $Mode.Substring($separatorIndex + 1)
-        if ($candidateMode -in @('Auto', 'Scan', 'Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Monitor', 'InternetMonitor') -and $candidatePayload.StartsWith('base64:')) {
-            $Mode = $candidateMode
-            $Payload = $candidatePayload
-        }
+# El paquete externo v1 codifica Mode y Payload en Base64 para no incluir
+# metacaracteres como | en la línea de comandos de Windows PowerShell 5.1.
+# Se conservan el formato anterior Mode|base64:... y los parámetros normales.
+$script:WorkerTransport = "parameters"
+$workerModes = @('Auto', 'Scan', 'Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Monitor', 'InternetMonitor')
+$workerArgument = [string]$Mode
+if ($Mode -eq 'UI' -and @($args).Count -gt 0) { $workerArgument = [string]$args[0] }
+$workerTransportInvalid = $false
+if ($workerArgument.StartsWith('v1:')) {
+    try {
+        $decodedWorkerArgument = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($workerArgument.Substring(3)))
+        $workerArgument = $decodedWorkerArgument
+        $script:WorkerTransport = "v1"
     }
+    catch { $workerTransportInvalid = $true }
 }
+if (-not $workerTransportInvalid) {
+    if ($workerArgument.Contains('|')) {
+        $separatorIndex = $workerArgument.IndexOf('|')
+        if ($separatorIndex -gt 0) {
+            $candidateMode = $workerArgument.Substring(0, $separatorIndex)
+            $candidatePayload = $workerArgument.Substring($separatorIndex + 1)
+            if ($candidateMode -in $workerModes -and $candidatePayload.StartsWith('base64:')) {
+                $Mode = $candidateMode
+                $Payload = $candidatePayload
+                if ($script:WorkerTransport -eq 'parameters') { $script:WorkerTransport = "pipe" }
+            }
+            else { $workerTransportInvalid = $true }
+        }
+        else { $workerTransportInvalid = $true }
+    }
+    elseif ($script:WorkerTransport -eq 'v1') { $workerTransportInvalid = $true }
+}
+if ($workerTransportInvalid) { $Mode = 'InvalidTransport' }
 
 Set-StrictMode -Version 1.0
 $ErrorActionPreference = "Stop"
@@ -2139,8 +2159,8 @@ if ($Mode -ne "UI") {
             }
             catch { }
             $payloadType = $payload.GetType().FullName
-            $encodedTransport = $Payload.StartsWith('base64:')
-            Write-WorkerLog "Payload recibido: Mode=$Mode; transporteCodificado=$encodedTransport; tipo=$payloadType; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
+            $encodedTransport = ($Payload.StartsWith('base64:') -or $script:WorkerTransport -eq 'v1')
+            Write-WorkerLog "Payload recibido: Mode=$Mode; transporte=$($script:WorkerTransport); transporteCodificado=$encodedTransport; tipo=$payloadType; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
         }
         switch ($Mode) {
             "Auto" {
@@ -2339,6 +2359,8 @@ $script:SpeedTestText = "Prueba: sin medir"
 $script:AutoStarted = $false
 $script:AutoPendingStart = $false
 $script:AutoCompleted = $false
+$script:AutoScanPending = $false
+$script:StartupScanSucceeded = $false
 $script:GraphSamples = New-Object System.Collections.Generic.List[object]
 $script:GraphPanel = $null
 $script:GraphSummaryLabel = $null
@@ -3253,10 +3275,12 @@ function Start-BackgroundTask {
         $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
         $payloadArgument = "base64:" + [System.Convert]::ToBase64String($payloadBytes)
 
-        # Un único argumento combina Mode y Payload. Algunos builds de PowerShell
-        # 5.1 solo conservan el primer argumento de -FilePath; el parser inicial
-        # del script ya admite este formato y evita recibir Payload="{}".
-        $jobArgument = "$Mode|$payloadArgument"
+        # El paquete v1 codifica también el separador: la cadena externa solo
+        # contiene Base64 y no tiene '|', comillas ni espacios para la shell.
+        # El worker conserva compatibilidad con el paquete Mode|base64:... anterior.
+        $transportText = "$Mode|$payloadArgument"
+        $transportBytes = [System.Text.Encoding]::UTF8.GetBytes($transportText)
+        $jobArgument = "v1:" + [System.Convert]::ToBase64String($transportBytes)
         $job = Start-Job -Name $Name -FilePath $script:ScriptPath `
             -ArgumentList @([string]$jobArgument) -ErrorAction Stop
         $script:BackgroundJobs[$Name] = $job
@@ -3628,6 +3652,7 @@ function Handle-BackgroundResult {
         if ($selectedIndex -lt 0 -and $networkCount -gt 0) { $selectedIndex = 0 }
         $script:ListNetworks.SelectedIndex = $selectedIndex
         Write-Log "Escaneo completado: $networkCount red(es) visible(s)." "SUCCESS"
+        if ($script:AutoScanPending) { $script:StartupScanSucceeded = $true }
         if (-not $script:Monitoring) {
             if ([string]::IsNullOrWhiteSpace($script:AdapterName)) {
                 Update-StatusUI -MainText "$($script:IcoX) NO HAY ADAPTADOR WI-FI" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Conecta el adaptador MediaTek y refresca"
@@ -3792,17 +3817,18 @@ function Check-BackgroundJobs {
         catch { Write-Log "Error al leer la tarea '$name': $($_.Exception.Message)" "WARN" }
 
         if ($job.State -in @('Completed', 'Failed', 'Stopped', 'Disconnected')) {
+            $terminalState = $job.State
             if ($name -eq 'InternetMonitor') {
                 $script:InternetMonitoring = $false
-                if ($job.State -eq 'Failed') { $script:InternetText = "Internet ↓: error" }
+                if ($terminalState -eq 'Failed') { $script:InternetText = "Internet ↓: error" }
                 else { $script:InternetText = "Internet ↓: detenido" }
                 $script:InternetSampleValid = $false
                 Write-Log "El monitor de Internet terminó." "WARN"
                 Update-SpeedUI
                 Update-GraphSummary
             }
-            if ($name -eq 'Speed' -and $job.State -in @('Failed', 'Stopped', 'Disconnected')) {
-                $stoppedByUser = $job.State -eq 'Stopped'
+            if ($name -eq 'Speed' -and $terminalState -in @('Failed', 'Stopped', 'Disconnected')) {
+                $stoppedByUser = $terminalState -eq 'Stopped'
                 $script:SpeedTestText = if ($stoppedByUser) { "Prueba: cancelada" } else { "Prueba: error" }
                 $script:InternetText = if ($stoppedByUser) { "Internet ↓: medición cancelada" } else { "Internet ↓: error" }
                 $script:InternetSampleValid = $false
@@ -3822,16 +3848,30 @@ function Check-BackgroundJobs {
                 Write-Log "El trabajo de vigilancia terminó; la vigilancia está detenida." "WARN"
                 Update-StatusUI -MainText "$($script:IcoDot) VIGILANCIA DETENIDA" -MainColor ([System.Drawing.Color]::FromArgb(156, 163, 175)) -SubText "Pulsa Iniciar Vigilancia para reanudar"
             }
-            if ($name -eq 'Auto' -and $job.State -in @('Failed', 'Stopped', 'Disconnected')) {
+            if ($name -eq 'Auto' -and $terminalState -in @('Failed', 'Stopped', 'Disconnected')) {
                 $script:AutoPendingStart = $false
                 $script:AutoCompleted = $true
                 Update-StatusUI -MainText "$($script:IcoX) ERROR EN CONFIGURACIÓN AUTOMÁTICA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "El proceso terminó sin un resultado válido; revisa el registro"
             }
-            if ($job.State -eq 'Failed') { Write-Log "La tarea '$name' falló en el proceso de segundo plano." "ERROR" }
+            if ($terminalState -eq 'Failed') { Write-Log "La tarea '$name' falló en el proceso de segundo plano." "ERROR" }
             try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
             $script:BackgroundJobs.Remove($name)
+            if ($name -eq 'Scan' -and $script:AutoScanPending) {
+                $script:AutoScanPending = $false
+                if ($terminalState -eq 'Completed' -and $script:StartupScanSucceeded) {
+                    # El escaneo inicial ya terminó y se retiró del registro de
+                    # tareas; ahora sí puede arrancar el flujo Auto sin solaparse.
+                    Start-AutoJob
+                }
+                else {
+                    $script:AutoStarted = $false
+                    $script:AutoCompleted = $true
+                    Update-StatusUI -MainText "$($script:IcoX) ERROR EN ESCANEO INICIAL" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Pulsa Refrescar para reintentar la búsqueda de redes"
+                    Write-Log "El escaneo inicial no devolvió una lista válida; no se inició la conexión automática." "WARN"
+                }
+            }
             if ($name -eq 'Auto') {
-                if ($script:AutoPendingStart -and $job.State -eq 'Completed') {
+                if ($script:AutoPendingStart -and $terminalState -eq 'Completed') {
                     $script:AutoPendingStart = $false
                     # El worker Auto ya terminó; ahora los monitores pueden
                     # coexistir sin solaparse con la conexión u optimización.
@@ -3855,7 +3895,7 @@ function Check-BackgroundJobs {
     }
 }
 
-function Start-AutoWorkflow {
+function Start-AutoJob {
     if ($script:AutoStarted) { return }
     $script:AutoStarted = $true
     $script:AutoPendingStart = $false
@@ -3865,7 +3905,25 @@ function Start-AutoWorkflow {
     }
     else {
         $script:AutoStarted = $false
+        $script:AutoCompleted = $true
         Update-StatusUI -MainText "$($script:IcoX) NO SE PUDO INICIAR EL PROCESO AUTOMÁTICO" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Revisa el registro"
+    }
+    Update-ControlState
+}
+
+function Start-AutoWorkflow {
+    if ($script:AutoStarted -or $script:AutoScanPending) { return }
+    $script:AutoScanPending = $true
+    $script:StartupScanSucceeded = $false
+    $script:AutoCompleted = $false
+    Update-StatusUI -MainText "$($script:IcoDot) REFRESCO INICIAL DE WI-FI" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Buscando conexiones Wi-Fi visibles"
+    if (Start-BackgroundTask -Name 'Scan' -Mode 'Scan' -Payload @{}) {
+        Write-Log "Refresco inicial de conexiones Wi-Fi iniciado." "CYAN"
+    }
+    else {
+        $script:AutoScanPending = $false
+        $script:AutoCompleted = $true
+        Update-StatusUI -MainText "$($script:IcoX) NO SE PUDO INICIAR EL REFRESCO" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Pulsa Refrescar para reintentar"
     }
     Update-ControlState
 }
@@ -4476,6 +4534,7 @@ $form.Add_FormClosing({
 $form.Add_Shown({
     Write-Log "=== WI-FI LOCK & VPN SHIELD v4.0 INICIADO ===" "CYAN"
     Write-Log "Los escaneos y cambios se ejecutan en segundo plano; no uses Application.DoEvents." "INFO"
+    Write-Log "Script cargado: $($script:ScriptPath)" "INFO"
     Start-AutoWorkflow
 })
 

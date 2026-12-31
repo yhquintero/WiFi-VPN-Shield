@@ -42,25 +42,34 @@ la VPN; no se garantiza una conexión permanente.
 
 ### Transporte de workers
 
-Los trabajos usan `Start-Job -FilePath` con `Mode` y payload codificado como argumentos.
-No se genera un scriptblock en runtime ni se interpola JSON en código. El worker también
-acepta una decodificación JSON adicional si PowerShell deserializa el objeto como texto.
+Los trabajos usan `Start-Job -FilePath` con un único argumento `Modo|base64:...`.
+El parser inicial separa `Mode` y payload antes de decodificar JSON; así PowerShell 5.1
+no pierde el segundo argumento. No se genera un scriptblock en runtime ni se interpola
+JSON en código. El worker también admite una decodificación JSON adicional si
+PowerShell deserializa el objeto como texto y rechaza escalares o arrays como payload.
 Los payloads con campos `Password`, `Passphrase`, `Credentials`, `SharedKey` o
 `KeyMaterial` se rechazan. El diagnóstico muestra tipo, claves, SSID y perfil, pero
-nunca el contenido completo.
+nunca el contenido completo ni la cadena Base64.
 
 ### Gráficos y velocidad
 
 - **Tráfico en tiempo real**: área bajo la curva, rejilla, valor actual y leyenda con
-  Internet, VPN RX y VPN TX en KB/s. Los puntos se dibujan con tipos GDI+ explícitos.
+  Wi-Fi RX/TX, Internet, VPN RX y VPN TX en KB/s. Los puntos se dibujan con tipos GDI+
+  explícitos; la primera muestra sin delta de bytes se marca `--`, no como cero real.
 - **Internet real**: descarga medida desde bytes y tiempo, con Cloudflare y Cachefly
-  como fuentes automáticas.
+  como fuentes automáticas. La alcanzabilidad se comprueba además con respuestas HTTP
+  reales (`generate_204` o `connecttest.txt`), no con IP, gateway o asociación Wi-Fi.
 - **VPN RX/TX**: diferencias de los contadores del adaptador VPN activo; no son la
   velocidad nominal del Wi-Fi.
+- **Estados separados**: la cabecera distingue Wi-Fi asociado, enlace saludable e
+  Internet confirmado. “Wi-Fi + Internet” solo aparece cuando los tres estados son
+  compatibles; una descarga correcta también confirma Internet.
 - **Duración y detalles VPN**: cronómetro desde la detección de la VPN, estado del
   adaptador, IP local y endpoint remoto cuando Windows expose conexiones de los
   procesos VPN. Si no se detecta el servidor, se muestra “no detectado”.
-- **Wi-Fi nominal/RX/TX**: información del adaptador, separada de la medición de Internet.
+- **Wi-Fi nominal/RX/TX**: información del adaptador y deltas de bytes, separada de la
+  medición de descarga de Internet. La conversión usa 1 Mbps = 1.000.000 bits/s. Si
+  Windows no expone los contadores de estadísticas, la tasa se marca como no válida.
 
 Fast.com se mantiene como primera opción oficial en el navegador. No se incluye una
 implementación inestable de scraping de su token/API no documentada; la medición
@@ -82,6 +91,9 @@ botones sin eliminar ninguna acción:
   `Percent` que absorbe el espacio libre al maximizar o redimensionar.
 - Los botones de redes, conexión, vigilancia, medición y registro conservan sus
   eventos y tienen tamaños compactos; las casillas también conservan su texto.
+- Los controles estándar usan marcas ASCII legibles; el icono de conexión se dibuja
+  con GDI+ y no depende de fuentes de símbolos. El porcentaje de señal tiene fondo
+  contraste incluso cuando la red está seleccionada.
 - La comprobación visual debe incluir Windows 11, escala de pantalla y ventana
   maximizada. La validación estática no demuestra el aspecto renderizado.
 
@@ -99,7 +111,8 @@ En ese equipo, con sesión de administrador:
 1. Ejecuta `.\WiFi-VPN-Shield-v4.ps1` desde `D:\Proyectos\Github\WiFi-VPN-Shield` con
    Windows PowerShell 5.1 y repite con PowerShell 7.
 2. Confirma que el registro muestra las claves `SSID`, `ProfileName` y `AdapterName`
-   recibidas por el worker, sin el antiguo objeto con solo `Length`.
+   recibidas por el worker, `transporteCodificado=True` y sin el antiguo objeto con
+   solo `Length` ni `JSON=2` como payload predeterminado.
 3. Con dos redes conocidas, comprueba la reconexión ante falla y el cambio preventivo
    cuando aparece una alternativa claramente mejor.
 4. Prueba una red sin perfil: cancelar no crea perfil; autorizar guarda el perfil en
@@ -107,9 +120,12 @@ En ese equipo, con sesión de administrador:
 5. Abre OpenVPN Connect, conecta un perfil y comprueba RX/TX, duración, estado, IP local
    y servidor (o el aviso honesto “no detectado”).
 6. Repite la medición de Internet y verifica que los cuerpos incompletos, HTML/JSON y
-   respuestas `Forbidden` no se presentan como velocidad válida.
-7. Redimensiona la ventana y comprueba que el gráfico no emite `MethodException` y que
-   los botones permanecen compactos.
+   respuestas `Forbidden` no se presentan como velocidad válida. Comprueba que Wi-Fi
+   asociado sin respuesta HTTP se muestra como “sin Internet”, y que una respuesta
+   HTTP real cambia el estado a confirmado.
+7. Redimensiona la ventana y comprueba que el gráfico no emite `MethodException`, que
+   Wi-Fi RX/TX, Internet y VPN RX/TX aparecen por separado y que los botones permanecen
+   compactos. La primera muestra debe mostrar `--` hasta disponer de un delta válido.
 
 Las comprobaciones estáticas no sustituyen esta prueba. Si el worker recibe un payload
 incompleto, revisa la línea `Payload recibido`: debe mostrar el tipo y las claves reales.

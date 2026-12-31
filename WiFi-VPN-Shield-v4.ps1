@@ -17,6 +17,8 @@
     Fast.com se ofrece primero como prueba oficial en el navegador; como no tiene una API
     pública estable para PowerShell, la medición automática usa Cloudflare y Cachefly.
     Los gráficos muestran descarga real de Internet y contadores del adaptador VPN activo.
+    La vigilancia puede cambiar entre perfiles Wi-Fi conocidos con margen de señal; las
+    redes sin perfil requieren autorización y se guardan únicamente en el almacén de Windows.
     La recuperación es automática, pero no garantiza una VPN permanente ni supera el plan contratado.
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\WiFi-VPN-Shield-v4.ps1
@@ -28,7 +30,7 @@ param(
 )
 
 # Compatibilidad con trabajadores antiguos que recibían "Modo|base64:..." en
-# un único argumento. Los trabajos nuevos usan un scriptblock autocontenido.
+# un único argumento. Los trabajos nuevos usan FilePath y ArgumentList.
 if (-not [string]::IsNullOrWhiteSpace($Mode) -and $Mode.Contains('|')) {
     $modeParts = @($Mode -split '\|', 2)
     if ($modeParts.Count -eq 2 -and $modeParts[1].StartsWith('base64:')) {
@@ -93,8 +95,22 @@ function Write-WorkerResult {
 }
 
 function Get-PayloadValue {
-    param([object]$Payload, [string]$Name)
+    param([object]$Payload, [string]$Name, [int]$Depth = 0)
     if ($null -eq $Payload) { return $null }
+
+    if ($Payload -is [string]) {
+        $jsonText = $Payload.Trim()
+        if ($Depth -lt 3 -and ($jsonText.StartsWith('{') -or $jsonText.StartsWith('['))) {
+            try {
+                $parsedPayload = ConvertFrom-Json -InputObject $jsonText
+                if ($parsedPayload -isnot [string]) {
+                    return (Get-PayloadValue -Payload $parsedPayload -Name $Name -Depth ($Depth + 1))
+                }
+            }
+            catch { }
+        }
+        return $null
+    }
 
     # Windows PowerShell 5.1 puede deserializar ConvertFrom-Json como un
     # PSObject cuyas propiedades no se resuelven de forma fiable con el
@@ -359,18 +375,20 @@ function Find-WiFiProfile {
         $parts = @($line -split ':', 2)
         $label = if ($parts.Count -eq 2) { $parts[0].Trim() } else { "" }
         $value = if ($parts.Count -eq 2) { $parts[1].Trim() } else { "" }
-        $isProfileHeading = $label -match '(?i)^(?:all\s+user\s+profiles?\b.*|user\s+profiles?\b.*|profiles?\s+of\s+user\b.*|profiles?\b.*|perfil(?:es)?(?:\s+de\s+usuario)?\b.*)$'
+        $isProfileHeading = ($trimmed -match '(?i)^(?:all\s+user\s+profiles?\b|user\s+profiles?\b|profiles?\s+of\s+user\b|perfiles?\s+de\s+usuario\b|todos\s+los\s+perfiles?\s+de\s+usuario\b)')
         if ($isProfileHeading) {
             $profileSection = $true
             if ($value -ne "" -and -not $profiles.Contains($value)) { [void]$profiles.Add($value) }
             continue
         }
-        # Las entradas de perfil suelen estar indentadas y pueden contener ':'.
-        if ($profileSection -and $line -match '^\s+\S') {
+        # En español el encabezado puede ser "Perfiles de usuario en el equipo"
+        # y las entradas van indentadas. Se admite también ':' dentro del nombre.
+        if ($line -match '^\s+\S' -and ($profileSection -or $trimmed -notmatch ':')) {
+            $profileSection = $true
             if (-not $profiles.Contains($trimmed)) { [void]$profiles.Add($trimmed) }
             continue
         }
-        if ($parts.Count -eq 2) { $profileSection = $false }
+        if ($parts.Count -eq 2 -and $value -ne "") { $profileSection = $false }
     }
 
     if ($profiles.Count -eq 0) {
@@ -522,6 +540,79 @@ function Connect-ToTarget {
     if ($null -ne $current -and -not [string]::IsNullOrWhiteSpace($current.Error)) { $message += " $($current.Error)" }
     Write-WorkerLog "No se completó la conexión a '$SSID' en 20 segundos. $message" "ERROR"
     return [pscustomobject]@{ Success = $false; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current; Message = $message }
+}
+
+function Invoke-WiFiRoam {
+    param(
+        [string]$AdapterName, [string]$CurrentSSID, [int]$CurrentSignal = 0,
+        [bool]$CurrentHealthy = $true, [bool]$AllowUnknown = $true
+    )
+
+    # La conmutación automática solo usa perfiles que Windows ya conoce. Una red
+    # desconocida se devuelve como solicitud de credenciales, nunca se conecta
+    # ni se intenta adivinar su clave desde el worker.
+    $networks = @(Get-AvailableWiFiNetworks)
+    $knownCandidates = New-Object System.Collections.Generic.List[object]
+    $unknownCandidates = New-Object System.Collections.Generic.List[object]
+    foreach ($network in $networks) {
+        $ssid = [string]$network.SSID
+        if ([string]::IsNullOrWhiteSpace($ssid) -or $ssid -ceq $CurrentSSID) { continue }
+        $signal = [int]$network.Signal
+        try { $profileName = Find-WiFiProfile -SSID $ssid }
+        catch {
+            Write-WorkerLog "No se pudo consultar el perfil de '$ssid' durante el escaneo de alternativas: $($_.Exception.Message)" "WARN"
+            continue
+        }
+        $candidate = [pscustomobject]@{
+            SSID = $ssid; Signal = $signal; Auth = [string]$network.Auth
+            ProfileName = [string]$profileName; HasProfile = (-not [string]::IsNullOrWhiteSpace($profileName))
+        }
+        if ($candidate.HasProfile) { [void]$knownCandidates.Add($candidate) }
+        else { [void]$unknownCandidates.Add($candidate) }
+    }
+
+    $known = @($knownCandidates.ToArray() | Sort-Object Signal -Descending)
+    $unknown = @($unknownCandidates.ToArray() | Sort-Object Signal -Descending)
+    $bestUnknown = if ($unknown.Count -gt 0) { $unknown[0] } else { $null }
+    $margin = if ($CurrentHealthy) { 15 } else { 0 }
+    $minimumSignal = if ($CurrentHealthy) { 60 } else { 35 }
+    $roamErrors = New-Object System.Collections.Generic.List[string]
+    $attempts = 0
+    foreach ($candidate in $known) {
+        $better = ($candidate.Signal -ge ($CurrentSignal + $margin))
+        if ($candidate.Signal -lt $minimumSignal -or (-not $better -and $CurrentHealthy)) { continue }
+        $attempts++
+        if ($attempts -gt 3) { break }
+        Write-WorkerLog "Probando alternativa conocida '$($candidate.SSID)' con señal $($candidate.Signal)% frente a $CurrentSignal%." "CYAN"
+        $connection = Connect-ToTarget -SSID $candidate.SSID -ProfileName $candidate.ProfileName -AdapterName $AdapterName
+        if ($connection.Success) {
+            return [pscustomobject]@{
+                Action = "Switch"; Success = $true; SSID = [string]$candidate.SSID
+                ProfileName = [string]$candidate.ProfileName; Signal = [int]$candidate.Signal
+                Current = $connection.Current; Message = $connection.Message
+            }
+        }
+        [void]$roamErrors.Add("$($candidate.SSID): $($connection.Message)")
+    }
+    if ($roamErrors.Count -gt 0) {
+        return [pscustomobject]@{
+            Action = "Error"; Success = $false
+            Message = "No se pudo cambiar a una alternativa conocida. $($roamErrors -join ' | ')"
+        }
+    }
+
+    if ($AllowUnknown -and $null -ne $bestUnknown) {
+        $margin = if ($CurrentHealthy) { 20 } else { 10 }
+        $minimumSignal = if ($CurrentHealthy) { 60 } else { 50 }
+        if ($bestUnknown.Signal -ge $minimumSignal -and $bestUnknown.Signal -ge ($CurrentSignal + $margin)) {
+            return [pscustomobject]@{
+                Action = "Credentials"; Success = $true; Network = $bestUnknown
+                Message = "Hay una red mejor sin perfil: '$($bestUnknown.SSID)'. Se requiere autorización para guardar sus credenciales."
+            }
+        }
+    }
+
+    return [pscustomobject]@{ Action = "None"; Success = $true; Message = "No hay una alternativa que cumpla el margen de señal." }
 }
 
 function Invoke-AutoWorkflow {
@@ -1447,12 +1538,14 @@ function Queue-MonitorStatus {
         [double]$LinkMbps, [double]$RxMbps, [double]$TxMbps,
         [double]$VpnRxMbps, [double]$VpnTxMbps,
         [bool]$Log, [string]$Level, [string]$Message,
-        [string]$VpnServer = "", [string]$VpnLocalIP = "", [double]$VpnDurationSeconds = 0.0
+        [string]$VpnServer = "", [string]$VpnLocalIP = "", [double]$VpnDurationSeconds = 0.0,
+        [string]$ProfileName = "", [bool]$AutoSwitch = $true
     )
     $vpnRxKBps = ($VpnRxMbps * 1000.0 / 8.0) / 1024.0
     $vpnTxKBps = ($VpnTxMbps * 1000.0 / 8.0) / 1024.0
     Queue-WorkerEvent -Event ([pscustomobject]@{
         Kind = "Monitor"; Action = "Monitor"; State = $State; SSID = [string]$Current.SSID
+        ProfileName = $ProfileName; AutoSwitch = $AutoSwitch
         Signal = $Current.Signal; IPv4 = [string]$Current.IPv4; Gateway = [string]$Current.Gateway
         Vpn = $VpnText; VpnUp = $VpnUp; LinkMbps = $LinkMbps
         RxMbps = [math]::Round($RxMbps, 2); TxMbps = [math]::Round($TxMbps, 2)
@@ -1505,7 +1598,7 @@ function Recover-VPN {
 }
 
 function Start-MonitorWorker {
-    param([string]$SSID, [string]$ProfileName, [string]$AdapterName, [bool]$AutoVPN)
+    param([string]$SSID, [string]$ProfileName, [string]$AdapterName, [bool]$AutoVPN, [bool]$AutoSwitch = $true)
 
     if ([string]::IsNullOrWhiteSpace($AdapterName)) {
         $adapter = Get-WiFiAdapter
@@ -1551,11 +1644,15 @@ function Start-MonitorWorker {
     $lastVpnRecovery = [DateTime]::MinValue
     $lastState = "Starting"
     $lastErrorLog = [DateTime]::MinValue
-    Write-WorkerLog "Vigilancia iniciada para '$SSID'. Revisa Wi-Fi, servicios VPN y tráfico cada 3 segundos." "CYAN"
+    $nextRoamScan = (Get-Date).AddSeconds(10)
+    $nextCredentialRequest = [DateTime]::MinValue
+    $lastRoamErrorLog = [DateTime]::MinValue
+    Write-WorkerLog "Vigilancia iniciada para '$SSID'. Revisa Wi-Fi, servicios VPN y tráfico cada 3 segundos; conmutación automática: $AutoSwitch." "CYAN"
 
     while ($true) {
         try {
             $current = Get-CurrentWiFiInfo -AdapterName $AdapterName
+            $currentSignalValue = if ($null -eq $current.Signal) { 0 } else { [int]$current.Signal }
             $stats = $null
             try { $stats = Get-LinkStatistics -AdapterName $AdapterName } catch { }
             $rxMbps = 0.0
@@ -1633,6 +1730,59 @@ function Start-MonitorWorker {
             $eventLevel = "INFO"
             $eventMessage = ""
 
+            if ($AutoSwitch -and (Get-Date) -ge $nextRoamScan) {
+                $roamNow = Get-Date
+                $nextRoamScan = $roamNow.AddSeconds(20)
+                $roam = $null
+                try {
+                    $roam = Invoke-WiFiRoam -AdapterName $AdapterName -CurrentSSID $SSID `
+                        -CurrentSignal $currentSignalValue -CurrentHealthy $wifiOk -AllowUnknown $true
+                }
+                catch {
+                    if (((Get-Date) - $lastRoamErrorLog).TotalSeconds -ge 60) {
+                        Write-WorkerLog "Error al buscar alternativas Wi-Fi: $($_.Exception.Message)" "WARN"
+                        $lastRoamErrorLog = Get-Date
+                    }
+                }
+                if ($null -ne $roam -and $roam.Action -eq "Switch" -and $roam.Success) {
+                    $SSID = [string]$roam.SSID
+                    $ProfileName = [string]$roam.ProfileName
+                    if ($null -ne $roam.Current) { $current = $roam.Current }
+                    $previousStats = $null
+                    $failures = 0; $reconnectAttempts = 0; $nextReconnect = [DateTime]::MinValue
+                    $nextRoamScan = $roamNow.AddSeconds(45)
+                    $nextCredentialRequest = $roamNow.AddSeconds(30)
+                    $wifiOk = ($null -ne $current -and $current.Connected -and $current.SSID -ceq $SSID -and $current.LinkHealthy)
+                    $state = if ($wifiOk) { "Connected" } else { "Warning" }
+                    $eventLog = $true; $eventLevel = "SUCCESS"
+                    $eventMessage = "Cambio automático completado a '$SSID' (señal $($roam.Signal)%)."
+                    Queue-WorkerEvent -Event ([pscustomobject]@{
+                        Kind = "Roam"; Action = "Roam"; SSID = $SSID; ProfileName = $ProfileName
+                        Signal = [int]$roam.Signal; AdapterName = [string]$AdapterName
+                        Log = $false; Level = "INFO"; Message = $eventMessage
+                    })
+                    Flush-WorkerEvents
+                }
+                elseif ($null -ne $roam -and $roam.Action -eq "Credentials" -and (Get-Date) -ge $nextCredentialRequest) {
+                    $nextCredentialRequest = (Get-Date).AddSeconds(120)
+                    $nextReconnect = (Get-Date).AddSeconds(15)
+                    Queue-WorkerEvent -Event ([pscustomobject]@{
+                        Kind = "CredentialRequest"; Action = "Monitor"
+                        SSID = [string]$roam.Network.SSID; Auth = [string]$roam.Network.Auth
+                        Signal = [int]$roam.Network.Signal; AdapterName = [string]$AdapterName
+                        Log = $true; Level = "WARN"; Message = $roam.Message
+                    })
+                    Flush-WorkerEvents
+                }
+                elseif ($null -ne $roam -and $roam.Action -eq "Error") {
+                    $nextReconnect = (Get-Date).AddSeconds(10)
+                    if (((Get-Date) - $lastRoamErrorLog).TotalSeconds -ge 60) {
+                        Write-WorkerLog $roam.Message "WARN"
+                        $lastRoamErrorLog = Get-Date
+                    }
+                }
+            }
+
             if (-not $wifiOk) {
                 $failures++
                 if ($failures -eq 1) {
@@ -1645,7 +1795,7 @@ function Start-MonitorWorker {
                     Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
                         -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
                         -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
-                        -Log $eventLog -Level $eventLevel -Message $eventMessage
+                        -ProfileName $ProfileName -AutoSwitch $AutoSwitch -Log $eventLog -Level $eventLevel -Message $eventMessage
                     Flush-WorkerEvents
                     $eventLog = $false
                     $result = Connect-ToTarget -SSID $SSID -ProfileName $ProfileName -AdapterName $AdapterName
@@ -1663,7 +1813,7 @@ function Start-MonitorWorker {
                             Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
                                 -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
                                 -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
-                                -Log $true -Level "WARN" -Message $eventMessage
+                                -ProfileName $ProfileName -AutoSwitch $AutoSwitch -Log $true -Level "WARN" -Message $eventMessage
                             Flush-WorkerEvents
                             $eventLog = $false
                             try {
@@ -1699,7 +1849,7 @@ function Start-MonitorWorker {
             Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
                 -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
                 -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
-                -Log $eventLog -Level $eventLevel -Message $eventMessage
+                -ProfileName $ProfileName -AutoSwitch $AutoSwitch -Log $eventLog -Level $eventLevel -Message $eventMessage
             Flush-WorkerEvents
             $lastState = $state
         }
@@ -1745,7 +1895,14 @@ if ($Mode -ne "UI") {
         if ($payloadJson.StartsWith("base64:")) {
             $payloadJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payloadJson.Substring(7)))
         }
-        $payload = ConvertFrom-Json $payloadJson
+        $payload = ConvertFrom-Json -InputObject $payloadJson
+        # Algunas versiones de PowerShell deserializan el objeto dentro de un
+        # Start-Job como una cadena JSON. Si ocurre, se decodifica una vez más;
+        # el límite evita bucles con texto que no sea JSON válido.
+        for ($payloadPass = 0; $payloadPass -lt 3 -and $payload -is [string]; $payloadPass++) {
+            try { $payload = ConvertFrom-Json -InputObject $payload }
+            catch { break }
+        }
         if ($Mode -in @('Connect', 'Monitor', 'Auto', 'Disconnect')) {
             $payloadSSID = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
             $payloadProfile = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
@@ -1758,7 +1915,8 @@ if ($Mode -ne "UI") {
                 else { $payloadKeys = @($payload.PSObject.Properties | ForEach-Object { $_.Name }) }
             }
             catch { }
-            Write-WorkerLog "Payload recibido: Mode=$Mode; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
+            $payloadType = if ($null -eq $payload) { "null" } else { $payload.GetType().FullName }
+            Write-WorkerLog "Payload recibido: Mode=$Mode; tipo=$payloadType; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
         }
         switch ($Mode) {
             "Auto" {
@@ -1775,6 +1933,7 @@ if ($Mode -ne "UI") {
                 $backupPath = Join-Path (Get-BackupDirectory) 'latest.json'
                 $data = [pscustomobject]@{
                     AdapterName = if ($null -ne $adapter) { [string]$adapter.Name } else { "" }
+                    AdapterGuid = if ($null -ne $adapter) { [string](Get-PayloadValue -Payload $adapter -Name 'InterfaceGuid') } else { "" }
                     AdapterDescription = if ($null -ne $adapter) { [string]$adapter.InterfaceDescription } else { "" }
                     LinkSpeed = if ($null -ne $adapter) { [string]$adapter.LinkSpeed } else { "" }
                     Networks = $networks
@@ -1791,7 +1950,8 @@ if ($Mode -ne "UI") {
                 }
                 Write-WorkerLog "SSID recibido correctamente en el worker: '$ssid'." "INFO"
                 $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
-                $result = Connect-ToTarget -SSID $ssid -AdapterName $adapterName
+                $profileName = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
+                $result = Connect-ToTarget -SSID $ssid -ProfileName $profileName -AdapterName $adapterName
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Connect" -Success $result.Success -Message $result.Message -Data $result
             }
@@ -1848,8 +2008,11 @@ if ($Mode -ne "UI") {
                 $ssid = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
                 $profileName = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
                 $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
-                $autoVpn = [bool](Get-PayloadValue -Payload $payload -Name 'AutoVPN')
-                Start-MonitorWorker -SSID $ssid -ProfileName $profileName -AdapterName $adapterName -AutoVPN $autoVpn
+                $autoVpnValue = Get-PayloadValue -Payload $payload -Name 'AutoVPN'
+                $autoVpn = if ($null -eq $autoVpnValue) { $true } else { [bool]$autoVpnValue }
+                $autoSwitchValue = Get-PayloadValue -Payload $payload -Name 'AutoSwitch'
+                $autoSwitch = if ($null -eq $autoSwitchValue) { $true } else { [bool]$autoSwitchValue }
+                Start-MonitorWorker -SSID $ssid -ProfileName $profileName -AdapterName $adapterName -AutoVPN $autoVpn -AutoSwitch $autoSwitch
             }
             default { throw "Modo worker desconocido: $Mode" }
         }
@@ -1862,8 +2025,9 @@ if ($Mode -ne "UI") {
 }
 
 # ============================================================================
-# Modo UI: Windows Forms. Ningún netsh, Get-NetAdapter, powercfg o descarga se
-# ejecuta directamente en el hilo de la interfaz; todos usan Start-Job.
+# Modo UI: Windows Forms. Los escaneos y cambios pesados usan Start-Job.
+# La creación de perfiles usa la API nativa solo tras consentimiento y reutiliza
+# el GUID obtenido en el escaneo; no escribe credenciales en disco.
 # ============================================================================
 $ErrorActionPreference = "Continue"
 Add-Type -AssemblyName System.Windows.Forms
@@ -1889,9 +2053,11 @@ $script:LogHistory = New-Object System.Collections.Generic.List[string]
 $script:BackgroundJobs = @{}
 $script:UiTimer = $null
 $script:FormClosing = $false
+$script:UiReady = $false
 $script:TargetSSID = $null
 $script:TargetProfile = $null
 $script:AdapterName = $null
+$script:AdapterGuid = $null
 $script:AdapterDescription = $null
 $script:Monitoring = $false
 $script:MonitorState = "Idle"
@@ -1912,9 +2078,18 @@ $script:BtnSpeed = $null
 $script:BtnSpeedCancel = $null
 $script:BtnInternet = $null
 $script:BtnRefresh = $null
+$script:BtnAddNetwork = $null
 $script:BtnDiag = $null
 $script:ChkAutoScroll = $null
 $script:ChkAutoVPN = $null
+$script:ChkAutoRoam = $null
+$script:CredentialDialogOpen = $false
+$script:PendingCredentialRequest = $null
+$script:CredentialSuppressed = @{}
+$script:ResumeMonitoringAfterConnect = $false
+$script:ResumeInternetAfterConnect = $false
+$script:CredentialPreviousSSID = $null
+$script:CredentialPreviousProfile = $null
 $script:LinkText = "Wi-Fi nominal: --"
 $script:RxText = "Wi-Fi RX: --"
 $script:TxText = "Wi-Fi TX: --"
@@ -2007,12 +2182,7 @@ function Update-GraphSummary {
     $parts = New-Object System.Collections.Generic.List[string]
     if ($script:InternetSampleValid) { [void]$parts.Add("Internet real ↓: $([math]::Round($script:InternetKBps, 1)) KB/s") }
     if ($script:VpnSampleValid) {
-        $durationSeconds = [double]$script:VpnDurationSeconds
-        if ($script:VpnConnectedSince -ne ([DateTime]::MinValue)) {
-            $durationSeconds = [math]::Max($durationSeconds, ((Get-Date) - $script:VpnConnectedSince).TotalSeconds)
-        }
-        $duration = Format-Duration -Seconds $durationSeconds
-        [void]$parts.Add("VPN ↓: $([math]::Round($script:VpnRxKBps, 1)) KB/s | ↑: $([math]::Round($script:VpnTxKBps, 1)) KB/s | $duration")
+        [void]$parts.Add("VPN ↓: $([math]::Round($script:VpnRxKBps, 1)) KB/s | ↑: $([math]::Round($script:VpnTxKBps, 1)) KB/s")
     }
     if ($parts.Count -eq 0) { $script:GraphSummaryLabel.Text = "Esperando mediciones reales..." }
     else { $script:GraphSummaryLabel.Text = ($parts -join " | ") }
@@ -2039,17 +2209,20 @@ function Draw-Graph {
     param([System.Drawing.Graphics]$Graphics, [System.Drawing.Rectangle]$Bounds)
 
     $titleFont = [System.Drawing.Font]::new("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
-    $smallFont = [System.Drawing.Font]::new("Segoe UI", 7.5, [System.Drawing.FontStyle]::Regular)
+    $valueFont = [System.Drawing.Font]::new("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $smallFont = [System.Drawing.Font]::new("Segoe UI", 7, [System.Drawing.FontStyle]::Regular)
     $titleBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(226, 232, 240))
     $smallBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(148, 163, 184))
     $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(51, 65, 85), 1)
+    $gridPen.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
     try {
         $Graphics.Clear([System.Drawing.Color]::FromArgb(10, 14, 23))
-        $Graphics.DrawString("Tráfico en tiempo real", $titleFont, $titleBrush, 10, 4)
-        $plotLeft = 46
-        $plotRight = [math]::Max($plotLeft + 20, $Bounds.Width - 10)
-        $plotTop = 28
-        $plotBottom = [math]::Max($plotTop + 20, $Bounds.Height - 42)
+        $Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $Graphics.DrawString("Tráfico en tiempo real", $titleFont, $titleBrush, 10, 5)
+        $plotLeft = 58
+        $plotRight = [math]::Max($plotLeft + 20, $Bounds.Width - 12)
+        $plotTop = 36
+        $plotBottom = [math]::Max($plotTop + 20, $Bounds.Height - 43)
         $plotWidth = $plotRight - $plotLeft
         $plotHeight = $plotBottom - $plotTop
         if ($plotWidth -lt 20 -or $plotHeight -lt 20) { return }
@@ -2063,11 +2236,12 @@ function Draw-Graph {
             }
         }
         $maxValue = [math]::Ceiling($maxValue / 10.0) * 10.0
-        for ($i = 0; $i -le 4; $i++) {
-            $y = $plotBottom - (($plotHeight * $i) / 4.0)
-            $Graphics.DrawLine($gridPen, $plotLeft, [float]$y, $plotRight, [float]$y)
-            $axisValue = [math]::Round(($maxValue * $i / 4.0), 1)
-            $Graphics.DrawString(("$axisValue KB/s"), $smallFont, $smallBrush, 2, [float]($y - 7))
+        if ($maxValue -le 0) { $maxValue = 10.0 }
+        for ($i = 0; $i -le 3; $i++) {
+            $y = $plotBottom - (($plotHeight * $i) / 3.0)
+            $Graphics.DrawLine($gridPen, [float]$plotLeft, [float]$y, [float]$plotRight, [float]$y)
+            $axisValue = [math]::Round(($maxValue * $i / 3.0), 1)
+            $Graphics.DrawString(("$axisValue KB/s"), $smallFont, $smallBrush, 3, [float]($y - 7))
         }
 
         $count = $script:GraphSamples.Count
@@ -2075,67 +2249,114 @@ function Draw-Graph {
             $Graphics.DrawString("Esperando mediciones reales...", $smallFont, $smallBrush, $plotLeft + 8, ($plotTop + ($plotHeight / 2.0)))
         }
         else {
-            $denominator = [math]::Max(1, $count - 1)
+            $graphEnd = $script:GraphSamples[$count - 1].Timestamp
+            $firstTimestamp = $script:GraphSamples[0].Timestamp
+            $sampleSpan = ($graphEnd - $firstTimestamp).TotalSeconds
+            if ($sampleSpan -gt 120) {
+                $graphStart = $graphEnd.AddSeconds(-120); $graphSpan = 120.0
+            }
+            else {
+                $graphStart = $firstTimestamp; $graphSpan = [math]::Max(1.0, $sampleSpan)
+            }
             $series = @(
                 @{ Name = "Internet"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238); Kind = "Internet" },
                 @{ Name = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153); Kind = "VpnRx" },
                 @{ Name = "VPN TX"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36); Kind = "VpnTx" }
             )
             foreach ($item in $series) {
-                $pen = [System.Drawing.Pen]::new($item.Color, 2)
                 $points = [System.Collections.Generic.List[System.Drawing.PointF]]::new()
-                try {
-                    for ($i = 0; $i -lt $count; $i++) {
-                        $sample = $script:GraphSamples[$i]
-                        $hasValue = $false
-                        $value = 0.0
-                        if ($item.Kind -eq "Internet") {
-                            $hasValue = [bool]$sample.HasInternet; $value = [double]$sample.InternetKBps
-                        }
-                        elseif ($item.Kind -eq "VpnRx") {
-                            $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnRxKBps
-                        }
-                        else {
-                            $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnTxKBps
-                        }
-                        if (-not $hasValue) { continue }
-                        $x = $plotLeft + (($i / $denominator) * $plotWidth)
-                        $y = $plotBottom - (($value / $maxValue) * $plotHeight)
-                        [void]$points.Add([System.Drawing.PointF]::new([float]$x, [float]$y))
+                for ($i = 0; $i -lt $count; $i++) {
+                    $sample = $script:GraphSamples[$i]
+                    $hasValue = $false
+                    $value = 0.0
+                    if ($item.Kind -eq "Internet") {
+                        $hasValue = [bool]$sample.HasInternet; $value = [double]$sample.InternetKBps
                     }
-                    if ($points.Count -gt 1) {
+                    elseif ($item.Kind -eq "VpnRx") {
+                        $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnRxKBps
+                    }
+                    else {
+                        $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnTxKBps
+                    }
+                    if (-not $hasValue) { continue }
+                    $elapsedSeconds = ($sample.Timestamp - $graphStart).TotalSeconds
+                    if ($elapsedSeconds -lt 0) { continue }
+                    $x = $plotLeft + ([math]::Min(1.0, ($elapsedSeconds / $graphSpan)) * $plotWidth)
+                    $y = $plotBottom - ([math]::Min(1.0, ($value / $maxValue)) * $plotHeight)
+                    [void]$points.Add([System.Drawing.PointF]::new([float]$x, [float]$y))
+                }
+                if ($points.Count -eq 0) { continue }
+
+                # GraphicsPath evita pasar Object[] a overloads de GDI+.
+                $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
+                $areaBrush = $null
+                $pen = $null
+                try {
+                    $firstPoint = $points[0]
+                    $lastPoint = $points[$points.Count - 1]
+                    $path.AddLine([float]($firstPoint.X), [float]$plotBottom, [float]($firstPoint.X), [float]($firstPoint.Y))
+                    for ($pointIndex = 1; $pointIndex -lt $points.Count; $pointIndex++) {
+                        $previousPoint = $points[$pointIndex - 1]
+                        $currentPoint = $points[$pointIndex]
+                        $path.AddLine([float]($previousPoint.X), [float]($previousPoint.Y), [float]($currentPoint.X), [float]($currentPoint.Y))
+                    }
+                    $path.AddLine([float]($lastPoint.X), [float]($lastPoint.Y), [float]($lastPoint.X), [float]$plotBottom)
+                    $path.CloseFigure()
+                    $areaBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(38, $item.Color))
+                    $Graphics.FillPath($areaBrush, $path)
+
+                    $pen = [System.Drawing.Pen]::new($item.Color, 2)
+                    $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+                    $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+                    if ($points.Count -eq 1) {
+                        $Graphics.FillEllipse($pen.Brush, [float]($firstPoint.X - 3), [float]($firstPoint.Y - 3), 6.0, 6.0)
+                    }
+                    else {
                         for ($pointIndex = 1; $pointIndex -lt $points.Count; $pointIndex++) {
                             $previousPoint = $points[$pointIndex - 1]
                             $currentPoint = $points[$pointIndex]
                             $Graphics.DrawLine($pen, [float]($previousPoint.X), [float]($previousPoint.Y), [float]($currentPoint.X), [float]($currentPoint.Y))
                         }
                     }
-                    elseif ($points.Count -eq 1) {
-                        $point = $points[0]
-                        $Graphics.FillEllipse([System.Drawing.Brushes]::White, [float]($point.X - 2), [float]($point.Y - 2), 4.0, 4.0)
-                    }
                 }
-                finally { $pen.Dispose() }
+                finally {
+                    if ($null -ne $pen) { $pen.Dispose() }
+                    if ($null -ne $areaBrush) { $areaBrush.Dispose() }
+                    $path.Dispose()
+                }
             }
         }
 
-        $legendY = $Bounds.Height - 22
-        $legendX = 10
+        if ($Bounds.Width -ge 500) {
+            $currentText = if ($script:InternetSampleValid) {
+                "Internet ↓ $([math]::Round($script:InternetKBps, 1)) KB/s"
+            } else { "Sin medición de Internet" }
+            $Graphics.DrawString($currentText, $valueFont, $titleBrush, [float]($Bounds.Width - 245), 6)
+        }
+
+        $legendY = $Bounds.Height - 25
+        $legendX = 12
+        $internetLegend = if ($script:InternetSampleValid) { [math]::Round($script:InternetKBps, 1) } else { 0 }
+        $vpnRxLegend = if ($script:VpnSampleValid) { [math]::Round($script:VpnRxKBps, 1) } else { 0 }
+        $vpnTxLegend = if ($script:VpnSampleValid) { [math]::Round($script:VpnTxKBps, 1) } else { 0 }
         $legends = @(
-            @{ Text = "Internet real"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238) },
-            @{ Text = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153) },
-            @{ Text = "VPN TX"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
+            @{ Text = "Internet ↓ $internetLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238) },
+            @{ Text = "VPN RX ↓ $vpnRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153) },
+            @{ Text = "VPN TX ↑ $vpnTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
         )
         foreach ($item in $legends) {
-            $legendPen = [System.Drawing.Pen]::new($item.Color, 3)
-            try { $Graphics.DrawLine($legendPen, $legendX, $legendY + 6, $legendX + 16, $legendY + 6) }
+            $legendPen = [System.Drawing.Pen]::new($item.Color, 2)
+            try { $Graphics.DrawLine($legendPen, [float]$legendX, [float]($legendY + 7), [float]($legendX + 14), [float]($legendY + 7)) }
             finally { $legendPen.Dispose() }
-            $Graphics.DrawString($item.Text, $smallFont, $smallBrush, $legendX + 20, $legendY)
-            $legendX += 105
+            $legendText = [string]$item.Text
+            $Graphics.DrawString($legendText, $smallFont, $smallBrush, [float]($legendX + 19), [float]$legendY)
+            $legendX += 25 + [int]($Graphics.MeasureString($legendText, $smallFont).Width)
+            if ($legendX -gt $plotRight - 80) { break }
         }
     }
     finally {
-        $titleFont.Dispose(); $smallFont.Dispose(); $titleBrush.Dispose(); $smallBrush.Dispose(); $gridPen.Dispose()
+        $titleFont.Dispose(); $valueFont.Dispose(); $smallFont.Dispose()
+        $titleBrush.Dispose(); $smallBrush.Dispose(); $gridPen.Dispose()
     }
 }
 
@@ -2151,7 +2372,7 @@ function New-UILabel {
 }
 
 function New-UIButton {
-    param([string]$Text, [System.Drawing.Color]$BackColor, [System.Drawing.Color]$ForeColor, [int]$Height = 34, [float]$FontSize = 9)
+    param([string]$Text, [System.Drawing.Color]$BackColor, [System.Drawing.Color]$ForeColor, [int]$Height = 26, [float]$FontSize = 8)
     $button = New-Object System.Windows.Forms.Button
     $button.Text = $Text
     $button.Height = $Height
@@ -2180,7 +2401,11 @@ function Update-ControlState {
     $script:BtnDisconnect.Enabled = -not $actionBusy
     $script:BtnDiag.Enabled = -not $actionBusy
     $script:BtnRefresh.Enabled = -not $actionBusy
-    $script:ListNetworks.Enabled = -not $actionBusy
+    $script:ListNetworks.Enabled = (-not $actionBusy -and -not $script:CredentialDialogOpen)
+    if ($null -ne $script:BtnAddNetwork) {
+        $script:BtnAddNetwork.Enabled = (-not $actionBusy -and -not $script:CredentialDialogOpen -and $null -ne $script:ListNetworks.SelectedItem)
+    }
+    if ($null -ne $script:ChkAutoRoam) { $script:ChkAutoRoam.Enabled = -not $script:CredentialDialogOpen }
     $script:BtnStart.Enabled = (-not $actionBusy -and -not $script:Monitoring -and (-not [string]::IsNullOrWhiteSpace($script:TargetProfile)))
     $script:BtnStop.Enabled = $script:Monitoring
     $script:BtnSpeed.Enabled = -not $actionBusy
@@ -2189,6 +2414,318 @@ function Update-ControlState {
         $script:BtnInternet.Enabled = ($script:InternetMonitoring -or -not $actionBusy)
         if ($script:InternetMonitoring) { $script:BtnInternet.Text = "Detener Internet" }
         else { $script:BtnInternet.Text = "Internet en vivo" }
+    }
+}
+
+function Save-WiFiProfile {
+    param([string]$SSID, [string]$AdapterName, [string]$Password, [string]$Auth, [string]$AdapterGuid = "")
+
+    if ([string]::IsNullOrWhiteSpace($SSID)) {
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "El SSID está vacío." }
+    }
+    if ($Auth -match '(?i)802\.1X|enterprise|empresarial|\bEAP\b') {
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "Las redes empresariales/802.1X deben configurarse desde Windows con su certificado o credenciales." }
+    }
+    $isOpen = ($Auth -match '(?i)\b(open|abierta|sin autenticaci)')
+    if ([string]::IsNullOrWhiteSpace($Auth)) {
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "No se pudo determinar el tipo de autenticación de la red." }
+    }
+
+    $isWpa3 = ($Auth -match '(?i)WPA3|SAE')
+    $isHexKey = ($Password -match '^[0-9A-Fa-f]{64}$')
+    if (-not $isOpen) {
+        if ([string]::IsNullOrEmpty($Password)) {
+            return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "Introduce la contraseña de la red." }
+        }
+        $asciiPassword = [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($Password))
+        if ($asciiPassword -cne $Password) {
+            return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "La clave debe contener caracteres ASCII; Windows no aceptó caracteres no compatibles." }
+        }
+        if ($isWpa3 -and $isHexKey) {
+            return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "WPA3 requiere una frase de 8 a 63 caracteres, no una clave hexadecimal de 64." }
+        }
+        if (-not $isHexKey -and ($Password.Length -lt 8 -or $Password.Length -gt 63)) {
+            return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "La frase WPA/WPA2/WPA3 debe tener entre 8 y 63 caracteres." }
+        }
+    }
+
+    $guidText = [string]$AdapterGuid
+    if ([string]::IsNullOrWhiteSpace($guidText)) {
+        Import-Module NetAdapter -ErrorAction SilentlyContinue
+        $adapter = $null
+        if (-not [string]::IsNullOrWhiteSpace($AdapterName)) {
+            $adapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+        }
+        if ($null -eq $adapter) { $adapter = Get-WiFiAdapter }
+        if ($null -eq $adapter) {
+            return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "No se detectó el adaptador Wi-Fi." }
+        }
+        $guidText = [string](Get-PayloadValue -Payload $adapter -Name 'InterfaceGuid')
+        if ([string]::IsNullOrWhiteSpace($guidText)) { $guidText = [string](Get-PayloadValue -Payload $adapter -Name 'GUID') }
+    }
+    $interfaceGuid = [Guid]::Empty
+    try { $interfaceGuid = [Guid]$guidText }
+    catch {
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "No se pudo obtener el GUID del adaptador Wi-Fi." }
+    }
+    if ($interfaceGuid -eq [Guid]::Empty) {
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "El adaptador no expone un GUID válido para Windows WLAN." }
+    }
+
+    try {
+        if (-not ('WiFiShieldNativeMethods' -as [type])) {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WiFiShieldNativeMethods
+{
+    [DllImport("wlanapi.dll")]
+    public static extern uint WlanOpenHandle(uint clientVersion, IntPtr reserved, out uint negotiatedVersion, out IntPtr clientHandle);
+    [DllImport("wlanapi.dll")]
+    public static extern uint WlanCloseHandle(IntPtr clientHandle, IntPtr reserved);
+    [DllImport("wlanapi.dll", CharSet = CharSet.Unicode)]
+    public static extern uint WlanSetProfile(
+        IntPtr clientHandle,
+        [In] ref Guid interfaceGuid,
+        uint flags,
+        [MarshalAs(UnmanagedType.LPWStr)] string profileXml,
+        IntPtr allUserProfileSecurity,
+        [MarshalAs(UnmanagedType.Bool)] bool overwrite,
+        IntPtr reserved,
+        out uint reasonCode);
+}
+'@
+        }
+    }
+    catch {
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "No se pudo cargar la API nativa de Windows WLAN: $($_.Exception.Message)" }
+    }
+
+    $escapedSsid = [System.Security.SecurityElement]::Escape($SSID)
+    $escapedPassword = if ([string]::IsNullOrEmpty($Password)) { "" } else { [System.Security.SecurityElement]::Escape($Password) }
+    $authentication = if ($isOpen) { "open" } elseif ($isWpa3) { "WPA3SAE" } else { "WPA2PSK" }
+    $encryption = if ($isOpen) { "none" } else { "AES" }
+    $keyType = if ($isHexKey -and -not $isWpa3 -and -not $isOpen) { "networkKey" } else { "passPhrase" }
+    $transitionMode = if ($isWpa3) { '<transitionMode xmlns="http://www.microsoft.com/networking/WLAN/profile/v4">true</transitionMode>' } else { "" }
+    $sharedKey = if ($isOpen) { "" } else {
+        @"
+<sharedKey>
+<keyType>$keyType</keyType>
+<protected>false</protected>
+<keyMaterial>$escapedPassword</keyMaterial>
+</sharedKey>
+"@
+    }
+    $profileXml = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+<name>$escapedSsid</name>
+<SSIDConfig><SSID><name>$escapedSsid</name></SSID></SSIDConfig>
+<connectionType>ESS</connectionType>
+<connectionMode>manual</connectionMode>
+<autoSwitch>false</autoSwitch>
+<MSM><security><authEncryption>
+<authentication>$authentication</authentication>
+<encryption>$encryption</encryption>
+<useOneX>false</useOneX>
+$transitionMode
+</authEncryption>
+$sharedKey
+</security></MSM>
+</WLANProfile>
+"@
+
+    $handle = [IntPtr]::Zero
+    $negotiatedVersion = [uint32]0
+    $reasonCode = [uint32]0
+    try {
+        $result = [WiFiShieldNativeMethods]::WlanOpenHandle(2, [IntPtr]::Zero, [ref]$negotiatedVersion, [ref]$handle)
+        if ($result -ne 0) {
+            return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "WlanOpenHandle falló con código $result." }
+        }
+        # WLAN_PROFILE_USER (2): Windows guarda el perfil para el usuario actual
+        # y cifra la clave en su almacén. No se crea ningún XML en disco.
+        $result = [WiFiShieldNativeMethods]::WlanSetProfile(
+            $handle, [ref]$interfaceGuid, [uint32]2, $profileXml,
+            [IntPtr]::Zero, $true, [IntPtr]::Zero, [ref]$reasonCode)
+        if ($result -ne 0) {
+            return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "Windows rechazó el perfil (código $result; razón $reasonCode)." }
+        }
+        return [pscustomobject]@{
+            Success = $true; ProfileName = $SSID
+            Message = "Perfil de '$SSID' guardado por Windows para el usuario actual."
+        }
+    }
+    catch {
+        # No se incluye el mensaje de la excepción: podría contener el XML con la clave.
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; Message = "No se pudo guardar el perfil con Windows (tipo de error: $($_.Exception.GetType().FullName))." }
+    }
+    finally {
+        if ($handle -ne [IntPtr]::Zero) { [void][WiFiShieldNativeMethods]::WlanCloseHandle($handle, [IntPtr]::Zero) }
+        $profileXml = $null; $sharedKey = $null; $escapedPassword = $null; $asciiPassword = $null; $Password = $null
+    }
+}
+
+function Show-WiFiCredentialDialog {
+    param([string]$SSID, [string]$Auth)
+
+    $isOpen = ($Auth -match '(?i)\b(open|abierta|sin autenticaci)')
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = "Autorizar red Wi-Fi"
+    $dialog.ClientSize = New-Object System.Drawing.Size(570, 292)
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
+    $dialog.ShowInTaskbar = $false; $dialog.StartPosition = 'CenterParent'
+    $dialog.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+    $dialog.ForeColor = [System.Drawing.Color]::FromArgb(226, 232, 240)
+    $dialog.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $title = New-UILabel -Text "Guardar y conectarse a una red sin perfil" -Size 12 -Bold $true -Color ([System.Drawing.Color]::FromArgb(34, 211, 238))
+    $title.AutoSize = $false; $title.Location = New-Object System.Drawing.Point(20, 14); $title.Size = New-Object System.Drawing.Size(530, 28)
+    $dialog.Controls.Add($title)
+    $description = New-UILabel -Text "Windows guardará el perfil de '$SSID' para el usuario actual. La clave se cifrará en el almacén de Windows; el script no la guardará, exportará ni escribirá en el registro." -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(203, 213, 225))
+    $description.AutoSize = $false; $description.Location = New-Object System.Drawing.Point(20, 48); $description.Size = New-Object System.Drawing.Size(530, 66)
+    $dialog.Controls.Add($description)
+    $passwordLabelText = if ($isOpen) { "Contraseña (no requerida)" } else { "Contraseña" }
+    $passwordLabel = New-UILabel -Text $passwordLabelText -Size 9 -Color ([System.Drawing.Color]::FromArgb(226, 232, 240))
+    $passwordLabel.Location = New-Object System.Drawing.Point(20, 126)
+    $dialog.Controls.Add($passwordLabel)
+    $passwordBox = New-Object System.Windows.Forms.TextBox
+    $passwordBox.Location = New-Object System.Drawing.Point(155, 122); $passwordBox.Size = New-Object System.Drawing.Size(395, 25)
+    $passwordBox.UseSystemPasswordChar = $true
+    $passwordBox.Enabled = -not $isOpen
+    $dialog.Controls.Add($passwordBox)
+    $consent = New-Object System.Windows.Forms.CheckBox
+    $consent.Text = "Autorizo crear o actualizar este perfil en Windows y conectarme"
+    $consent.Location = New-Object System.Drawing.Point(20, 163); $consent.Size = New-Object System.Drawing.Size(530, 28)
+    $consent.ForeColor = [System.Drawing.Color]::FromArgb(226, 232, 240)
+    $dialog.Controls.Add($consent)
+    $okButton = New-UIButton -Text "Guardar y conectar" -BackColor ([System.Drawing.Color]::FromArgb(5, 150, 105)) -ForeColor ([System.Drawing.Color]::White) -Height 30 -FontSize 8.5
+    $okButton.Dock = 'None'; $okButton.Location = New-Object System.Drawing.Point(285, 235); $okButton.Size = New-Object System.Drawing.Size(145, 30); $okButton.Enabled = $false
+    $dialog.Controls.Add($okButton)
+    $cancelButton = New-UIButton -Text "Cancelar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 30 -FontSize 8.5
+    $cancelButton.Dock = 'None'; $cancelButton.Location = New-Object System.Drawing.Point(440, 235); $cancelButton.Size = New-Object System.Drawing.Size(110, 30)
+    $dialog.Controls.Add($cancelButton)
+    $dialog.AcceptButton = $okButton; $dialog.CancelButton = $cancelButton
+    $consent.Add_CheckedChanged({ $okButton.Enabled = $consent.Checked })
+    $okButton.Add_Click({
+        if (-not $consent.Checked) { return }
+        if (-not $isOpen -and [string]::IsNullOrEmpty($passwordBox.Text)) {
+            [System.Windows.Forms.MessageBox]::Show("Introduce la contraseña antes de continuar.", "Contraseña requerida", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            return
+        }
+        $dialog.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $dialog.Close()
+    })
+    $cancelButton.Add_Click({ $dialog.DialogResult = [System.Windows.Forms.DialogResult]::Cancel; $dialog.Close() })
+    $dialog.Add_Shown({ if (-not $isOpen) { $passwordBox.Focus() } else { $consent.Focus() } })
+
+    $approved = $false
+    $password = $null
+    try {
+        $result = $dialog.ShowDialog($form)
+        $approved = ($result -eq [System.Windows.Forms.DialogResult]::OK -and $consent.Checked)
+        if ($approved) { $password = $passwordBox.Text }
+    }
+    finally {
+        $passwordBox.Clear(); $passwordBox.Dispose(); $dialog.Dispose()
+    }
+    return [pscustomobject]@{ Approved = $approved; Password = $password; SSID = $SSID; Auth = $Auth }
+}
+
+function Prompt-AndSaveWiFiProfile {
+    param([string]$SSID, [string]$AdapterName, [string]$Auth, [string]$AdapterGuid = "")
+
+    $credentials = Show-WiFiCredentialDialog -SSID $SSID -Auth $Auth
+    if (-not $credentials.Approved) { return $null }
+    try {
+        return (Save-WiFiProfile -SSID $SSID -AdapterName $AdapterName -Password $credentials.Password -Auth $Auth -AdapterGuid $AdapterGuid)
+    }
+    finally {
+        $credentials.Password = $null
+        $credentials = $null
+    }
+}
+
+function Resume-WiFiAfterCredential {
+    param([bool]$ConnectionSucceeded = $false)
+
+    $resumeMonitoring = $script:ResumeMonitoringAfterConnect
+    $resumeInternet = $script:ResumeInternetAfterConnect
+    $previousSSID = $script:CredentialPreviousSSID
+    $previousProfile = $script:CredentialPreviousProfile
+    $script:ResumeMonitoringAfterConnect = $false
+    $script:ResumeInternetAfterConnect = $false
+    $script:CredentialPreviousSSID = $null
+    $script:CredentialPreviousProfile = $null
+    if (-not $ConnectionSucceeded) {
+        $script:TargetSSID = $previousSSID
+        $script:TargetProfile = $previousProfile
+    }
+    if ($resumeMonitoring -and -not [string]::IsNullOrWhiteSpace($script:TargetSSID) -and -not [string]::IsNullOrWhiteSpace($script:TargetProfile)) {
+        Start-Monitoring
+    }
+    if ($resumeInternet) { Start-InternetMonitor }
+}
+
+function Request-WiFiConnection {
+    param([string]$SSID, [string]$Auth, [int]$Signal = 0, [bool]$FromRoam = $false)
+
+    if ([string]::IsNullOrWhiteSpace($SSID)) { return }
+    if ($script:CredentialDialogOpen) {
+        $script:PendingCredentialRequest = [pscustomobject]@{ SSID = $SSID; Auth = $Auth; Signal = $Signal; FromRoam = $FromRoam }
+        return
+    }
+    $wasMonitoring = $script:Monitoring
+    $wasInternet = $script:InternetMonitoring
+    if (-not (Test-CanStartAction)) { return }
+
+    $script:CredentialDialogOpen = $true
+    $script:ResumeMonitoringAfterConnect = $wasMonitoring
+    $script:ResumeInternetAfterConnect = $wasInternet
+    $script:CredentialPreviousSSID = $script:TargetSSID
+    $script:CredentialPreviousProfile = $script:TargetProfile
+    try {
+        if ($script:Monitoring) { Stop-Monitoring }
+        Write-Log "Solicitud de credenciales para '$SSID' (señal $Signal%). La clave no se registrará." "CYAN"
+        try {
+            $saved = Prompt-AndSaveWiFiProfile -SSID $SSID -AdapterName $script:AdapterName -Auth $Auth -AdapterGuid $script:AdapterGuid
+        }
+        catch {
+            $script:CredentialSuppressed[$SSID] = (Get-Date).AddMinutes(2)
+            Write-Log "No se pudo abrir o procesar el diálogo de credenciales: $($_.Exception.Message)" "ERROR"
+            Resume-WiFiAfterCredential -ConnectionSucceeded $false
+            return
+        }
+        if ($null -eq $saved) {
+            $script:CredentialSuppressed[$SSID] = (Get-Date).AddMinutes(5)
+            Write-Log "Solicitud cancelada; no se creó ni modificó ningún perfil." "INFO"
+            Resume-WiFiAfterCredential -ConnectionSucceeded $false
+            return
+        }
+        if (-not $saved.Success) {
+            $script:CredentialSuppressed[$SSID] = (Get-Date).AddMinutes(2)
+            Write-Log -Message $saved.Message -Level "ERROR"
+            Resume-WiFiAfterCredential -ConnectionSucceeded $false
+            return
+        }
+        $script:CredentialSuppressed.Remove($SSID)
+        $script:TargetSSID = $SSID
+        $script:TargetProfile = [string]$saved.ProfileName
+        $payload = @{ SSID = $SSID; ProfileName = $saved.ProfileName; AdapterName = $script:AdapterName }
+        if (Start-BackgroundTask -Name 'Connect' -Mode 'Connect' -Payload $payload) {
+            Write-Log "Perfil guardado. Conectando a '$SSID'..." "CYAN"
+            Update-StatusUI -MainText "$($script:IcoDot) GUARDANDO Y CONECTANDO: $SSID" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Windows conserva el perfil; la clave no aparece en el registro"
+        }
+        else {
+            $script:CredentialSuppressed[$SSID] = (Get-Date).AddMinutes(2)
+            Write-Log "El perfil se guardó, pero no se pudo iniciar la conexión." "ERROR"
+            Resume-WiFiAfterCredential -ConnectionSucceeded $false
+        }
+    }
+    finally {
+        $script:CredentialDialogOpen = $false
+        Update-ControlState
     }
 }
 
@@ -2244,6 +2781,14 @@ function Test-CanStartAction {
 
 function Start-BackgroundTask {
     param([string]$Name, [string]$Mode, [hashtable]$Payload)
+    if ($null -ne $Payload) {
+        $forbiddenPayloadKeys = @($Payload.Keys | Where-Object { $_ -in @('Password', 'Passphrase', 'Credentials', 'SharedKey', 'KeyMaterial') })
+        if ($forbiddenPayloadKeys.Count -gt 0) {
+            Write-Log "Se rechazó un payload con campos sensibles; las credenciales solo se usan en el diálogo de Windows." "ERROR"
+            return $false
+        }
+    }
+    if ($null -eq $Payload) { $Payload = @{} }
     if ([string]::IsNullOrWhiteSpace($script:ScriptPath)) {
         Write-Log "Ejecuta el archivo .ps1 desde disco para poder crear trabajos en segundo plano." "ERROR"
         return $false
@@ -2283,16 +2828,11 @@ function Start-BackgroundTask {
         $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
         $payloadArgument = "base64:" + [System.Convert]::ToBase64String($payloadBytes)
 
-        # El scriptblock se crea con literales autocontenidos. Así no depende de
-        # $using:, ArgumentList ni de la serialización de variables en PowerShell
-        # 5.1: el worker recibe exactamente el mismo modo y payload que la UI.
-        # Las comillas simples se duplican para que rutas/SSID con ' sean seguros.
-        $pathLiteral = "'" + ([string]$script:ScriptPath).Replace("'", "''") + "'"
-        $modeLiteral = "'" + ([string]$Mode).Replace("'", "''") + "'"
-        $payloadLiteral = "'" + $payloadArgument.Replace("'", "''") + "'"
-        $jobSource = "& $pathLiteral -Mode $modeLiteral -Payload $payloadLiteral"
-        $jobScript = [scriptblock]::Create($jobSource)
-        $job = Start-Job -Name $Name -ErrorAction Stop -ScriptBlock $jobScript
+        # FilePath + ArgumentList es la ruta nativa de PowerShell 5.1. No se
+        # serializa un scriptblock creado en runtime ni se interpola el JSON en
+        # código: el worker recibe dos argumentos de texto sin ambigüedad.
+        $job = Start-Job -Name $Name -FilePath $script:ScriptPath `
+            -ArgumentList @([string]$Mode, [string]$payloadArgument) -ErrorAction Stop
         $script:BackgroundJobs[$Name] = $job
         return $true
     }
@@ -2333,6 +2873,10 @@ function Set-NetworkListItems {
 function Handle-BackgroundResult {
     param([object]$Result)
     if ($null -eq $Result) { return }
+    for ($resultPass = 0; $resultPass -lt 3 -and $Result -is [string]; $resultPass++) {
+        try { $Result = ConvertFrom-Json -InputObject $Result }
+        catch { break }
+    }
 
     $resultKind = [string](Get-PayloadValue -Payload $Result -Name 'Kind')
     if ([string]::IsNullOrWhiteSpace($resultKind)) {
@@ -2341,6 +2885,41 @@ function Handle-BackgroundResult {
     }
     if ($resultKind -eq "Log") {
         Write-Log -Message ([string](Get-PayloadValue -Payload $Result -Name 'Message')) -Level ([string](Get-PayloadValue -Payload $Result -Name 'Level'))
+        return
+    }
+
+    if ($resultKind -eq "Roam") {
+        $roamSSID = [string](Get-PayloadValue -Payload $Result -Name 'SSID')
+        $script:TargetSSID = $roamSSID
+        $script:TargetProfile = [string](Get-PayloadValue -Payload $Result -Name 'ProfileName')
+        $roamAdapter = [string](Get-PayloadValue -Payload $Result -Name 'AdapterName')
+        if (-not [string]::IsNullOrWhiteSpace($roamAdapter)) { $script:AdapterName = $roamAdapter }
+        if ($null -ne $script:ListNetworks) {
+            for ($i = 0; $i -lt $script:ListNetworks.Items.Count; $i++) {
+                if ([string]$script:ListNetworks.Items[$i].SSID -ceq $roamSSID) {
+                    $script:ListNetworks.SelectedIndex = $i
+                    break
+                }
+            }
+        }
+        $roamMessage = [string](Get-PayloadValue -Payload $Result -Name 'Message')
+        Write-Log -Message $roamMessage -Level "SUCCESS"
+        Update-StatusUI -MainText "$($script:IcoOk) RED CAMBIADA: $roamSSID" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "La vigilancia continúa con el nuevo perfil"
+        return
+    }
+
+    if ($resultKind -eq "CredentialRequest") {
+        if ($null -ne $script:ChkAutoRoam -and -not $script:ChkAutoRoam.Checked) { return }
+        $requestSSID = [string](Get-PayloadValue -Payload $Result -Name 'SSID')
+        if ($script:CredentialSuppressed.ContainsKey($requestSSID) -and $script:CredentialSuppressed[$requestSSID] -gt (Get-Date)) { return }
+        $script:PendingCredentialRequest = [pscustomobject]@{
+            SSID = $requestSSID
+            Auth = [string](Get-PayloadValue -Payload $Result -Name 'Auth')
+            Signal = [int](Get-PayloadValue -Payload $Result -Name 'Signal')
+            FromRoam = $true
+        }
+        $requestMessage = [string](Get-PayloadValue -Payload $Result -Name 'Message')
+        Write-Log -Message $requestMessage -Level "WARN"
         return
     }
 
@@ -2373,6 +2952,10 @@ function Handle-BackgroundResult {
 
     if ($resultKind -eq "Monitor") {
         if (-not $script:Monitoring) { return }
+        $monitorSSID = [string](Get-PayloadValue -Payload $Result -Name 'SSID')
+        $monitorProfile = [string](Get-PayloadValue -Payload $Result -Name 'ProfileName')
+        if (-not [string]::IsNullOrWhiteSpace($monitorSSID)) { $script:TargetSSID = $monitorSSID }
+        if (-not [string]::IsNullOrWhiteSpace($monitorProfile)) { $script:TargetProfile = $monitorProfile }
         $script:LinkText = "Wi-Fi nominal: $([math]::Round([double]$Result.LinkMbps, 0)) Mbps"
         $script:RxText = "Wi-Fi RX: $([math]::Round([double]$Result.RxMbps, 2)) Mbps"
         $script:TxText = "Wi-Fi TX: $([math]::Round([double]$Result.TxMbps, 2)) Mbps"
@@ -2465,6 +3048,21 @@ function Handle-BackgroundResult {
     if (-not $Result.Success) {
         $resultLogLevel = if ($action -eq "DeepRepair") { "WARN" } else { "ERROR" }
         Write-Log -Message $Result.Message -Level $resultLogLevel
+        $credentialFlow = ($script:ResumeMonitoringAfterConnect -or $script:ResumeInternetAfterConnect)
+        if ($action -eq "Connect" -and $credentialFlow) {
+            Resume-WiFiAfterCredential -ConnectionSucceeded $false
+        }
+        if ($action -eq "Connect" -and -not $credentialFlow -and ([string]$Result.Message -match 'No existe un perfil guardado')) {
+            $selected = $script:ListNetworks.SelectedItem
+            if ($null -ne $selected) {
+                $script:PendingCredentialRequest = [pscustomobject]@{
+                    SSID = [string]$selected.SSID; Auth = [string]$selected.Auth
+                    Signal = [int]$selected.Signal; FromRoam = $false
+                }
+                Update-ControlState
+                return
+            }
+        }
         if ($action -eq "DeepRepair") {
             Update-StatusUI -MainText "$($script:IcoGear) REPARACIÓN PARCIAL" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText $Result.Message
         }
@@ -2492,6 +3090,7 @@ function Handle-BackgroundResult {
     if ($action -eq "Scan") {
         $data = $Result.Data
         $script:AdapterName = [string]$data.AdapterName
+        $script:AdapterGuid = [string](Get-PayloadValue -Payload $data -Name 'AdapterGuid')
         $script:AdapterDescription = [string]$data.AdapterDescription
         if (-not [string]::IsNullOrWhiteSpace($data.LinkSpeed)) {
             $script:LinkText = "Wi-Fi nominal: $($data.LinkSpeed)"
@@ -2616,6 +3215,9 @@ function Handle-BackgroundResult {
     else {
         Write-Log -Message $Result.Message -Level "INFO"
     }
+    if ($action -eq "Connect" -and ($script:ResumeMonitoringAfterConnect -or $script:ResumeInternetAfterConnect)) {
+        Resume-WiFiAfterCredential -ConnectionSucceeded $true
+    }
     Update-ControlState
 }
 
@@ -2685,6 +3287,14 @@ function Check-BackgroundJobs {
     Update-GraphSummary
     if ($null -ne $script:GraphPanel) { $script:GraphPanel.Invalidate() }
     Update-ControlState
+    if ($null -ne $script:PendingCredentialRequest -and -not $script:CredentialDialogOpen) {
+        $credentialRequest = $script:PendingCredentialRequest
+        $script:PendingCredentialRequest = $null
+        if ($null -eq $script:ChkAutoRoam -or $script:ChkAutoRoam.Checked) {
+            Request-WiFiConnection -SSID $credentialRequest.SSID -Auth $credentialRequest.Auth `
+                -Signal $credentialRequest.Signal -FromRoam $credentialRequest.FromRoam
+        }
+    }
 }
 
 function Start-AutoWorkflow {
@@ -2742,12 +3352,14 @@ function Start-Monitoring {
     $payload = @{
         SSID = $script:TargetSSID; ProfileName = $script:TargetProfile
         AdapterName = $script:AdapterName; AutoVPN = $script:ChkAutoVPN.Checked
+        AutoSwitch = $script:ChkAutoRoam.Checked
     }
     if (Start-BackgroundTask -Name 'Monitor' -Mode 'Monitor' -Payload $payload) {
         $script:Monitoring = $true
         $script:MonitorState = "Monitor"
         Write-Log "Vigilancia iniciada para '$($script:TargetSSID)'." "SUCCESS"
-        Update-StatusUI -MainText "$($script:IcoDot) VIGILANDO: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Recuperación automática; no hay garantía de conexión permanente"
+        $roamStatus = if ($script:ChkAutoRoam.Checked) { "conmutación automática activa" } else { "conmutación automática desactivada" }
+        Update-StatusUI -MainText "$($script:IcoDot) VIGILANDO: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Recuperación automática; $roamStatus; redes nuevas requieren autorización"
     }
     Update-ControlState
 }
@@ -2757,8 +3369,8 @@ function Start-Monitoring {
 # ============================================================================
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Wi-Fi Lock & VPN Shield v4.0 - Windows 11"
-$form.Size = New-Object System.Drawing.Size(1200, 820)
-$form.MinimumSize = New-Object System.Drawing.Size(1024, 760)
+$form.Size = New-Object System.Drawing.Size(1120, 740)
+$form.MinimumSize = New-Object System.Drawing.Size(960, 680)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(243, 244, 246)
@@ -2769,11 +3381,11 @@ $root.Dock = 'Fill'
 $root.ColumnCount = 1
 $root.RowCount = 5
 $root.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 72)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 370)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 72)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 64)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 350)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
 $form.Controls.Add($root)
 
 $headerPanel = New-Object System.Windows.Forms.Panel
@@ -2788,7 +3400,7 @@ $headerPanel.Controls.Add($accentBar)
 $lblTitle = New-UILabel -Text "WI-FI LOCK & VPN SHIELD v4.0" -Size 14 -Bold $true -Color ([System.Drawing.Color]::FromArgb(34, 211, 238))
 $lblTitle.Location = New-Object System.Drawing.Point(20, 10)
 $headerPanel.Controls.Add($lblTitle)
-$lblSub = New-UILabel -Text "Selección automática + optimización + vigilancia VPN + gráficos de Internet real" -Size 9 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$lblSub = New-UILabel -Text "Selección + conmutación Wi-Fi + optimización + VPN + tráfico en vivo" -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $lblSub.Location = New-Object System.Drawing.Point(22, 42)
 $headerPanel.Controls.Add($lblSub)
 
@@ -2807,10 +3419,10 @@ $netCard.ColumnCount = 1
 $netCard.RowCount = 4
 $netCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
 $netCard.Margin = New-Object System.Windows.Forms.Padding(0)
-[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 26)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 150)))
-[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 40)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 165)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 34)))
 $main.Controls.Add($netCard, 0, 0)
 $lblNetHeader = New-UILabel -Text "REDES WI-FI VISIBLES" -Size 8.5 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $lblNetHeader.Dock = 'Fill'
@@ -2855,8 +3467,25 @@ $script:VpnDetailsLabel.AutoSize = $false
 $script:VpnDetailsLabel.TextAlign = 'MiddleLeft'
 $graphCard.Controls.Add($script:VpnDetailsLabel, 0, 2)
 
-$script:BtnRefresh = New-UIButton -Text "$($script:IcoRefresh) Refrescar redes" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(56, 189, 248)) -Height 32
-$netCard.Controls.Add($script:BtnRefresh, 0, 3)
+$networkActions = New-Object System.Windows.Forms.TableLayoutPanel
+$networkActions.Dock = 'Fill'
+$networkActions.ColumnCount = 3
+$networkActions.RowCount = 1
+[void]$networkActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 34)))
+[void]$networkActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 31)))
+[void]$networkActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
+$script:BtnRefresh = New-UIButton -Text "$($script:IcoRefresh) Refrescar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(56, 189, 248)) -Height 26 -FontSize 8
+$networkActions.Controls.Add($script:BtnRefresh, 0, 0)
+$script:BtnAddNetwork = New-UIButton -Text "Red sin perfil" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 26 -FontSize 8
+$networkActions.Controls.Add($script:BtnAddNetwork, 1, 0)
+$script:ChkAutoRoam = New-Object System.Windows.Forms.CheckBox
+$script:ChkAutoRoam.Text = "Cambiar red auto"
+$script:ChkAutoRoam.Checked = $true
+$script:ChkAutoRoam.Dock = 'Fill'; $script:ChkAutoRoam.AutoSize = $false
+$script:ChkAutoRoam.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
+$script:ChkAutoRoam.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$networkActions.Controls.Add($script:ChkAutoRoam, 2, 0)
+$netCard.Controls.Add($networkActions, 0, 3)
 
 $ctrlCard = New-Object System.Windows.Forms.TableLayoutPanel
 $ctrlCard.Dock = 'Fill'
@@ -2865,7 +3494,7 @@ $ctrlCard.AutoScroll = $true
 $ctrlCard.ColumnCount = 1
 $ctrlCard.RowCount = 8
 $ctrlCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
-$ctrlHeights = @(28, 38, 38, 36, 38, 34, 58, 38)
+$ctrlHeights = @(24, 30, 30, 28, 30, 26, 48, 30)
 for ($i = 0; $i -lt $ctrlHeights.Count; $i++) {
     $rowHeight = $ctrlHeights[$i]
     [void]$ctrlCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, $rowHeight)))
@@ -2996,7 +3625,7 @@ $script:LogBox = New-Object System.Windows.Forms.RichTextBox
 $script:LogBox.Dock = 'Fill'
 $script:LogBox.BackColor = [System.Drawing.Color]::FromArgb(7, 11, 18)
 $script:LogBox.ForeColor = [System.Drawing.Color]::FromArgb(209, 213, 219)
-$script:LogBox.Font = New-Object System.Drawing.Font("Consolas", 9.5)
+$script:LogBox.Font = New-Object System.Drawing.Font("Consolas", 8.5)
 $script:LogBox.ReadOnly = $true
 $script:LogBox.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $script:LogBox.WordWrap = $true
@@ -3010,7 +3639,7 @@ $root.Controls.Add($footerPanel, 0, 4)
 $script:StatusLabel = New-UILabel -Text "$($script:IcoDot) INICIANDO CONFIGURACIÓN AUTOMÁTICA" -Size 9 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $script:StatusLabel.Location = New-Object System.Drawing.Point(14, 6)
 $footerPanel.Controls.Add($script:StatusLabel)
-$script:SubStatusLabel = New-UILabel -Text "Automático: escanea → red con perfil → conecta → optimiza → vigila y mide Internet" -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(100, 116, 139))
+$script:SubStatusLabel = New-UILabel -Text "Perfiles guardados: conmutación automática; redes nuevas requieren autorización" -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(100, 116, 139))
 $script:SubStatusLabel.Location = New-Object System.Drawing.Point(14, 32)
 $footerPanel.Controls.Add($script:SubStatusLabel)
 
@@ -3057,6 +3686,21 @@ $script:ListNetworks.Add_DrawItem({
 })
 
 $script:BtnRefresh.Add_Click({ Refresh-NetworkList })
+$script:BtnAddNetwork.Add_Click({
+    $selected = $script:ListNetworks.SelectedItem
+    if ($null -eq $selected) {
+        Write-Log "Selecciona primero una red Wi-Fi." "WARN"
+        return
+    }
+    Request-WiFiConnection -SSID ([string]$selected.SSID) -Auth ([string]$selected.Auth) -Signal ([int]$selected.Signal) -FromRoam $false
+})
+$script:ChkAutoRoam.Add_CheckedChanged({
+    if (-not $script:UiReady -or -not $script:Monitoring -or $script:CredentialDialogOpen) { return }
+    if (-not [string]::IsNullOrWhiteSpace($script:TargetSSID) -and -not [string]::IsNullOrWhiteSpace($script:TargetProfile)) {
+        Stop-Monitoring
+        Start-Monitoring
+    }
+})
 $script:BtnConnect.Add_Click({
     if (-not (Test-CanStartAction)) { return }
     $selected = $script:ListNetworks.SelectedItem
@@ -3246,5 +3890,6 @@ $script:UiTimer = New-Object System.Windows.Forms.Timer
 $script:UiTimer.Interval = 500
 $script:UiTimer.Add_Tick({ Check-BackgroundJobs })
 $script:UiTimer.Start()
+$script:UiReady = $true
 Update-ControlState
 [System.Windows.Forms.Application]::Run($form)

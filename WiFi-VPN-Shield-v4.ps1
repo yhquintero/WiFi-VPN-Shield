@@ -124,6 +124,11 @@ function Write-WorkerResult {
 function Get-PayloadValue {
     param([object]$Payload, [string]$Name, [int]$Depth = 0)
     if ($null -eq $Payload) { return $null }
+    try {
+        $basePayload = $Payload.PSObject.BaseObject
+        if ($null -ne $basePayload) { $Payload = $basePayload }
+    }
+    catch { }
 
     if ($Payload -is [string]) {
         $jsonText = $Payload.Trim()
@@ -2128,49 +2133,72 @@ if ($Mode -ne "UI") {
         $payloadInputType = if ($null -eq $Payload) { "null" } else { $Payload.GetType().FullName }
         Write-WorkerLog "Worker recibe Mode=$Mode; transporte=$($script:WorkerTransport); tipoEntrada=$payloadInputType; longitudEntrada=$($payloadInputText.Length)" "INFO"
         if ([string]::IsNullOrWhiteSpace($Payload)) { throw "El payload del worker está vacío." }
-        $payloadJson = $payloadInputText
-        if ($payloadJson.StartsWith("base64:")) {
+        $payloadJson = $payloadInputText.Trim().Trim([char]0xFEFF).Trim()
+        $payloadWasEncoded = $payloadJson.StartsWith("base64:")
+        if ($payloadWasEncoded) {
             $payloadJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payloadJson.Substring(7)))
+            $payloadJson = $payloadJson.Trim().Trim([char]0xFEFF).Trim()
         }
-        # Un payload vacío es un objeto, no una cadena que tenga que interpretarse
-        # como SSID o perfil. Esto también evita el diagnóstico JSON=2 de workers
-        # que recibían el valor predeterminado del parámetro.
+        $payloadRootIsObject = $payloadJson.StartsWith('{')
         if ($payloadJson -eq '{}') {
-            $payload = @{}
+            $payloadObject = @{}
         }
         else {
-            $payload = ConvertFrom-Json -InputObject $payloadJson
-            # Algunas versiones de PowerShell devuelven una cadena JSON anidada.
-            for ($payloadPass = 0; $payloadPass -lt 3 -and $payload -is [string]; $payloadPass++) {
-                $nestedJson = $payload.Trim()
-                if ($nestedJson -eq '{}') { $payload = @{}; break }
-                try { $payload = ConvertFrom-Json -InputObject $nestedJson }
+            $payloadObject = ConvertFrom-Json -InputObject $payloadJson
+        }
+
+        # PowerShell 5.1 puede devolver una cadena JSON anidada o envolver un
+        # objeto en Object[]. Solo se desempaqueta si el JSON original era un
+        # objeto; un array JSON real sigue siendo rechazado.
+        for ($payloadPass = 0; $payloadPass -lt 5; $payloadPass++) {
+            if ($null -ne $payloadObject) {
+                try {
+                    $payloadBaseObject = $payloadObject.PSObject.BaseObject
+                    if ($null -ne $payloadBaseObject) { $payloadObject = $payloadBaseObject }
+                }
+                catch { }
+            }
+            if ($payloadObject -is [string]) {
+                $nestedJson = $payloadObject.Trim().Trim([char]0xFEFF).Trim()
+                if ($nestedJson.StartsWith('{')) { $payloadRootIsObject = $true }
+                if ($nestedJson -eq '{}') { $payloadObject = @{}; break }
+                try { $payloadObject = ConvertFrom-Json -InputObject $nestedJson }
                 catch { break }
+                continue
             }
-        }
-        if ($null -eq $payload) { throw "El payload del worker es JSON null; se espera un objeto." }
-        if ($payload -is [string] -or $payload -is [System.Array] -or $payload -is [System.ValueType]) {
-            throw "El payload del worker no es un objeto JSON válido. TipoEntrada=$payloadInputType; LongitudEntrada=$($payloadInputText.Length); JSONLongitud=$($payloadJson.Length)"
-        }
-        if ($Mode -in @('Connect', 'Monitor', 'Auto', 'Disconnect', 'Scan', 'Speed', 'InternetMonitor')) {
-            $payloadSSID = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
-            $payloadProfile = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
-            if ([string]::IsNullOrWhiteSpace($payloadProfile)) {
-                $payloadProfile = [string](Get-PayloadValue -Payload $payload -Name 'TargetProfile')
+            if ($payloadRootIsObject -and $payloadObject -is [System.Array]) {
+                if ($payloadObject.Count -eq 1) { $payloadObject = $payloadObject[0]; continue }
+                if ($payloadObject.Count -eq 0) { $payloadObject = @{}; break }
             }
-            $payloadKeys = @()
+            break
+        }
+
+        $payloadType = if ($null -eq $payloadObject) { "null" } else { $payloadObject.GetType().FullName }
+        $payloadIsObject = ($null -ne $payloadObject -and $payloadObject -isnot [string] -and $payloadObject -isnot [System.Array] -and $payloadObject -isnot [System.ValueType])
+        $payloadKeys = @()
+        $payloadSSID = ""
+        $payloadProfile = ""
+        if ($payloadIsObject) {
             try {
-                if ($payload -is [System.Collections.IDictionary]) { $payloadKeys = @($payload.Keys) }
-                else { $payloadKeys = @($payload.PSObject.Properties | ForEach-Object { $_.Name }) }
+                if ($payloadObject -is [System.Collections.IDictionary]) { $payloadKeys = @($payloadObject.Keys) }
+                else { $payloadKeys = @($payloadObject.PSObject.Properties | ForEach-Object { $_.Name }) }
             }
             catch { }
-            $payloadType = $payload.GetType().FullName
-            $encodedTransport = ($Payload.StartsWith('base64:') -or $script:WorkerTransport -eq 'v1')
-            Write-WorkerLog "Payload recibido: Mode=$Mode; transporte=$($script:WorkerTransport); transporteCodificado=$encodedTransport; tipo=$payloadType; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
+            $payloadSSID = [string](Get-PayloadValue -Payload $payloadObject -Name 'SSID')
+            $payloadProfile = [string](Get-PayloadValue -Payload $payloadObject -Name 'ProfileName')
+            if ([string]::IsNullOrWhiteSpace($payloadProfile)) {
+                $payloadProfile = [string](Get-PayloadValue -Payload $payloadObject -Name 'TargetProfile')
+            }
+        }
+        $encodedTransport = ($payloadWasEncoded -or $script:WorkerTransport -eq 'v1')
+        Write-WorkerLog "Payload recibido: Mode=$Mode; transporte=$($script:WorkerTransport); transporteCodificado=$encodedTransport; tipo=$payloadType; longitudJSON=$($payloadJson.Length); claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'." "INFO"
+        if ($null -eq $payloadObject) { throw "El payload del worker es JSON null; se espera un objeto." }
+        if (-not $payloadIsObject) {
+            throw "El payload del worker no es un objeto JSON válido. TipoEntrada=$payloadInputType; LongitudEntrada=$($payloadInputText.Length); JSONLongitud=$($payloadJson.Length); TipoPayload=$payloadType"
         }
         switch ($Mode) {
             "Auto" {
-                $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
+                $adapterName = [string](Get-PayloadValue -Payload $payloadObject -Name 'AdapterName')
                 $result = Invoke-AutoWorkflow -AdapterName $adapterName
                 if ($null -eq (Get-PayloadValue -Payload $result -Name 'Current')) {
                     $result | Add-Member -NotePropertyName Current -Value (Get-CurrentWiFiInfo -AdapterName $adapterName) -Force
@@ -2208,19 +2236,19 @@ if ($Mode -ne "UI") {
                 Write-WorkerResult -Action "Scan" -Success $true -Message "Escaneo completado." -Data $data
             }
             "Connect" {
-                $ssid = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
+                $ssid = [string](Get-PayloadValue -Payload $payloadObject -Name 'SSID')
                 if ([string]::IsNullOrWhiteSpace($ssid)) {
                     throw "El payload del worker no contiene un SSID válido; no se intentará conectar."
                 }
                 Write-WorkerLog "SSID recibido correctamente en el worker: '$ssid'." "INFO"
-                $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
-                $profileName = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
+                $adapterName = [string](Get-PayloadValue -Payload $payloadObject -Name 'AdapterName')
+                $profileName = [string](Get-PayloadValue -Payload $payloadObject -Name 'ProfileName')
                 $result = Connect-ToTarget -SSID $ssid -ProfileName $profileName -AdapterName $adapterName
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Connect" -Success $result.Success -Message $result.Message -Data $result
             }
             "Optimize" {
-                $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
+                $adapterName = [string](Get-PayloadValue -Payload $payloadObject -Name 'AdapterName')
                 $result = Invoke-Optimization -AdapterName $adapterName
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Optimize" -Success $true -Message $result.Message -Data $result
@@ -2236,8 +2264,8 @@ if ($Mode -ne "UI") {
                 Write-WorkerResult -Action "DeepRepair" -Success $result.Success -Message $result.Message -Data $result
             }
             "Disconnect" {
-                $profileName = [string](Get-PayloadValue -Payload $payload -Name 'TargetProfile')
-                $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
+                $profileName = [string](Get-PayloadValue -Payload $payloadObject -Name 'TargetProfile')
+                $adapterName = [string](Get-PayloadValue -Payload $payloadObject -Name 'AdapterName')
                 if (-not [string]::IsNullOrWhiteSpace($profileName)) {
                     $output = & netsh wlan set profileparameter name="$profileName" autoSwitch=yes 2>&1
                     if ($LASTEXITCODE -ne 0) { Write-WorkerLog "No se pudo liberar autoSwitch: $($output -join ' ')" "WARN" }
@@ -2253,7 +2281,7 @@ if ($Mode -ne "UI") {
                 Write-WorkerResult -Action "Disconnect" -Success $true -Message "Conexión liberada." -Data $null
             }
             "Diagnostic" {
-                $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
+                $adapterName = [string](Get-PayloadValue -Payload $payloadObject -Name 'AdapterName')
                 $result = Invoke-Diagnostic -AdapterName $adapterName
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Diagnostic" -Success $true -Message $result.Message -Data $result
@@ -2264,17 +2292,17 @@ if ($Mode -ne "UI") {
                 Write-WorkerResult -Action "Speed" -Success $result.Success -Message $result.Message -Data $result
             }
             "InternetMonitor" {
-                $intervalSeconds = [int](Get-PayloadValue -Payload $payload -Name 'IntervalSeconds')
+                $intervalSeconds = [int](Get-PayloadValue -Payload $payloadObject -Name 'IntervalSeconds')
                 if ($intervalSeconds -lt 1) { $intervalSeconds = 10 }
                 Start-InternetMonitorWorker -IntervalSeconds $intervalSeconds
             }
             "Monitor" {
-                $ssid = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
-                $profileName = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
-                $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
-                $autoVpnValue = Get-PayloadValue -Payload $payload -Name 'AutoVPN'
+                $ssid = [string](Get-PayloadValue -Payload $payloadObject -Name 'SSID')
+                $profileName = [string](Get-PayloadValue -Payload $payloadObject -Name 'ProfileName')
+                $adapterName = [string](Get-PayloadValue -Payload $payloadObject -Name 'AdapterName')
+                $autoVpnValue = Get-PayloadValue -Payload $payloadObject -Name 'AutoVPN'
                 $autoVpn = if ($null -eq $autoVpnValue) { $true } else { [bool]$autoVpnValue }
-                $autoSwitchValue = Get-PayloadValue -Payload $payload -Name 'AutoSwitch'
+                $autoSwitchValue = Get-PayloadValue -Payload $payloadObject -Name 'AutoSwitch'
                 $autoSwitch = if ($null -eq $autoSwitchValue) { $true } else { [bool]$autoSwitchValue }
                 Start-MonitorWorker -SSID $ssid -ProfileName $profileName -AdapterName $adapterName -AutoVPN $autoVpn -AutoSwitch $autoSwitch
             }
@@ -3298,8 +3326,7 @@ function Start-BackgroundTask {
             if ([string]::IsNullOrWhiteSpace($workerMode) -or $workerMode -eq 'UI') {
                 throw "El modo del worker no es válido."
             }
-            $workerOutput = @(& $workerScriptPath -Mode $workerMode -Payload $workerPayload -FromJobWrapper)
-            foreach ($outputItem in $workerOutput) { $outputItem }
+            & $workerScriptPath -Mode $workerMode -Payload $workerPayload -FromJobWrapper
         } -ErrorAction Stop
         $script:BackgroundJobs[$Name] = $job
         return $true
@@ -3341,10 +3368,16 @@ function Set-NetworkListItems {
 function Handle-BackgroundResult {
     param([object]$Result)
     if ($null -eq $Result) { return }
+    try {
+        $resultBaseObject = $Result.PSObject.BaseObject
+        if ($null -ne $resultBaseObject) { $Result = $resultBaseObject }
+    }
+    catch { }
     for ($resultPass = 0; $resultPass -lt 3 -and $Result -is [string]; $resultPass++) {
         try { $Result = ConvertFrom-Json -InputObject $Result }
         catch { break }
     }
+    if ($Result -is [System.Array] -and $Result.Count -eq 1) { $Result = $Result[0] }
 
     $resultKind = [string](Get-PayloadValue -Payload $Result -Name 'Kind')
     if ([string]::IsNullOrWhiteSpace($resultKind)) {

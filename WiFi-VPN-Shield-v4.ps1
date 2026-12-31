@@ -340,7 +340,7 @@ function Connect-ToTarget {
 
     $connectOutput = & netsh wlan connect name="$ProfileName" ssid="$SSID" interface="$AdapterName" 2>&1
     $connectCode = $LASTEXITCODE
-    if ($connectCode -ne 0) { Write-WorkerLog "netsh connect devolvió código $connectCode: $($connectOutput -join ' ')" "WARN" }
+    if ($connectCode -ne 0) { Write-WorkerLog "netsh connect devolvió código ${connectCode}: $($connectOutput -join ' ')" "WARN" }
 
     $deadline = (Get-Date).AddSeconds(20)
     $current = $null

@@ -965,7 +965,7 @@ function Invoke-SpeedTest {
                 $megabytes = $total / 1048576 / $watch.Elapsed.TotalSeconds
                 return [pscustomobject]@{
                     Success = $true; Url = $url; Bytes = $total; Seconds = $watch.Elapsed.TotalSeconds
-                    Mbps = [math]::Round($mbps, 2); MBps = [math]::Round($megabytes, 2)
+                    Mbps = [math]::Round($mbps, 2); MegabytesPerSecond = [math]::Round($megabytes, 2)
                     Message = "Medición completada: $([math]::Round($mbps, 2)) Mbps."
                 }
             }

@@ -16,7 +16,8 @@
     repite muestras de descarga y se muestra por separado del Wi-Fi nominal y de RX/TX.
     Fast.com se ofrece primero como prueba oficial en el navegador; como no tiene una API
     pública estable para PowerShell, la medición automática usa Cloudflare y Cachefly.
-    Los gráficos muestran descarga real de Internet y contadores del adaptador VPN activo.
+    Los gráficos muestran Wi-Fi RX/TX, descarga real de Internet y contadores del adaptador
+    VPN activo. La cabecera distingue asociación Wi-Fi, enlace saludable e Internet por HTTP.
     La vigilancia puede cambiar entre perfiles Wi-Fi conocidos con margen de señal; las
     redes sin perfil requieren autorización y se guardan únicamente en el almacén de Windows.
     La recuperación es automática, pero no garantiza una VPN permanente ni supera el plan contratado.
@@ -29,13 +30,18 @@ param(
     [string]$Payload = "{}"
 )
 
-# Compatibilidad con trabajadores antiguos que recibían "Modo|base64:..." en
-# un único argumento. Los trabajos nuevos usan FilePath y ArgumentList.
+# Un único argumento "Modo|base64:..." evita depender de la deserialización
+# de varios argumentos en workers. El separador se busca como texto, sin
+# interpretar el JSON ni registrar su contenido.
 if (-not [string]::IsNullOrWhiteSpace($Mode) -and $Mode.Contains('|')) {
-    $modeParts = @($Mode -split '\|', 2)
-    if ($modeParts.Count -eq 2 -and $modeParts[1].StartsWith('base64:')) {
-        $Mode = $modeParts[0]
-        $Payload = $modeParts[1]
+    $separatorIndex = $Mode.IndexOf('|')
+    if ($separatorIndex -gt 0) {
+        $candidateMode = $Mode.Substring(0, $separatorIndex)
+        $candidatePayload = $Mode.Substring($separatorIndex + 1)
+        if ($candidateMode -in @('Auto', 'Scan', 'Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Monitor', 'InternetMonitor') -and $candidatePayload.StartsWith('base64:')) {
+            $Mode = $candidateMode
+            $Payload = $candidatePayload
+        }
     }
 }
 
@@ -104,6 +110,9 @@ function Get-PayloadValue {
             try {
                 $parsedPayload = ConvertFrom-Json -InputObject $jsonText
                 if ($parsedPayload -isnot [string]) {
+                    return (Get-PayloadValue -Payload $parsedPayload -Name $Name -Depth ($Depth + 1))
+                }
+                elseif ($Depth + 1 -lt 3 -and $parsedPayload -cne $jsonText) {
                     return (Get-PayloadValue -Payload $parsedPayload -Name $Name -Depth ($Depth + 1))
                 }
             }
@@ -455,7 +464,7 @@ function Set-ProfileLock {
 }
 
 function Connect-ToTarget {
-    param([string]$SSID, [string]$AdapterName, [string]$ProfileName = "")
+    param([string]$SSID, [string]$AdapterName, [string]$ProfileName = "", [switch]$ForceReconnect)
 
     if ([string]::IsNullOrWhiteSpace($SSID)) {
         Write-WorkerLog "El worker recibió un SSID vacío; no se puede conectar." "ERROR"
@@ -485,14 +494,24 @@ function Connect-ToTarget {
     $beforeConnect = Get-CurrentWiFiInfo -AdapterName $AdapterName
     # Si ya hay una conexión válida al SSID seleccionado, no es necesario
     # desconectarla ni solicitar nuevamente las credenciales a Windows.
-    if ($null -ne $beforeConnect -and $beforeConnect.Connected -and $beforeConnect.SSID -ceq $SSID -and $beforeConnect.LinkHealthy) {
+    if (-not $ForceReconnect -and $null -ne $beforeConnect -and $beforeConnect.Connected -and $beforeConnect.SSID -ceq $SSID -and $beforeConnect.LinkHealthy) {
         $lockApplied = $false
         if ($profileFound) { $lockApplied = Set-ProfileLock -ProfileName $ProfileName -AdapterName $AdapterName }
         else { Write-WorkerLog "Ya conectado a '$SSID', pero no se encontró un perfil para configurarlo." "WARN" }
         $message = if ($lockApplied) { "Ya conectado y bloqueo aplicado." } else { "Ya conectado; revisa los parámetros de bloqueo o el perfil." }
         $logLevel = if ($lockApplied) { "SUCCESS" } else { "WARN" }
+        $connectivity = Test-InternetConnectivity
+        $internetOnline = [bool]$connectivity.Online
+        if (-not $internetOnline) {
+            $message += " Wi-Fi asociado, pero Internet no está alcanzable."
+            $logLevel = "WARN"
+        }
         Write-WorkerLog $message $logLevel
-        return [pscustomobject]@{ Success = $true; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $beforeConnect; Message = $message }
+        return [pscustomobject]@{
+            Success = $true; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $beforeConnect
+            InternetOnline = $internetOnline; InternetSource = [string]$connectivity.Source
+            InternetMessage = [string]$connectivity.Message; Message = $message
+        }
     }
 
     if (-not $profileFound) {
@@ -512,7 +531,7 @@ function Connect-ToTarget {
     $autoOutput = & netsh wlan set autoconfig enabled=yes interface="$AdapterName" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-WorkerLog "No se pudo habilitar WLAN AutoConfig: $($autoOutput -join ' ')" "WARN" }
 
-    if ($null -ne $beforeConnect -and $beforeConnect.Connected -and $beforeConnect.SSID -cne $SSID) {
+    if ($null -ne $beforeConnect -and $beforeConnect.Connected -and ($ForceReconnect -or $beforeConnect.SSID -cne $SSID)) {
         $disconnectOutput = & netsh wlan disconnect 2>&1
         if ($LASTEXITCODE -ne 0) { Write-WorkerLog "No se pudo desconectar la red anterior: $($disconnectOutput -join ' ')" "WARN" }
         Start-Sleep -Milliseconds 800
@@ -530,8 +549,18 @@ function Connect-ToTarget {
             if (-not $lockApplied) { $lockApplied = Set-ProfileLock -ProfileName $ProfileName -AdapterName $AdapterName }
             $message = if ($lockApplied) { "Conexión y bloqueo completados." } else { "Conexión completada; revisa los parámetros de bloqueo." }
             $logLevel = if ($lockApplied) { "SUCCESS" } else { "WARN" }
+            $connectivity = Test-InternetConnectivity
+            $internetOnline = [bool]$connectivity.Online
+            if (-not $internetOnline) {
+                $message += " Wi-Fi asociado, pero Internet no está alcanzable."
+                $logLevel = "WARN"
+            }
             Write-WorkerLog "Conectado a '$SSID' con IP $($current.IPv4) y gateway $($current.Gateway). $message" $logLevel
-            return [pscustomobject]@{ Success = $true; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current; Message = $message }
+            return [pscustomobject]@{
+                Success = $true; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current
+                InternetOnline = $internetOnline; InternetSource = [string]$connectivity.Source
+                InternetMessage = [string]$connectivity.Message; Message = $message
+            }
         }
         Start-Sleep -Milliseconds 500
     }
@@ -539,7 +568,10 @@ function Connect-ToTarget {
     $message = "Tiempo de conexión agotado."
     if ($null -ne $current -and -not [string]::IsNullOrWhiteSpace($current.Error)) { $message += " $($current.Error)" }
     Write-WorkerLog "No se completó la conexión a '$SSID' en 20 segundos. $message" "ERROR"
-    return [pscustomobject]@{ Success = $false; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current; Message = $message }
+    return [pscustomobject]@{
+        Success = $false; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current
+        InternetOnline = $false; InternetSource = ""; InternetMessage = "Conexión Wi-Fi no completada"; Message = $message
+    }
 }
 
 function Invoke-WiFiRoam {
@@ -585,22 +617,19 @@ function Invoke-WiFiRoam {
         if ($attempts -gt 3) { break }
         Write-WorkerLog "Probando alternativa conocida '$($candidate.SSID)' con señal $($candidate.Signal)% frente a $CurrentSignal%." "CYAN"
         $connection = Connect-ToTarget -SSID $candidate.SSID -ProfileName $candidate.ProfileName -AdapterName $AdapterName
-        if ($connection.Success) {
+        $connectionInternet = Get-PayloadValue -Payload $connection -Name 'InternetOnline'
+        if ($connection.Success -and $null -ne $connectionInternet -and [bool]$connectionInternet) {
             return [pscustomobject]@{
                 Action = "Switch"; Success = $true; SSID = [string]$candidate.SSID
                 ProfileName = [string]$candidate.ProfileName; Signal = [int]$candidate.Signal
-                Current = $connection.Current; Message = $connection.Message
+                Current = $connection.Current; InternetOnline = $true
+                InternetSource = [string](Get-PayloadValue -Payload $connection -Name 'InternetSource')
+                InternetMessage = [string](Get-PayloadValue -Payload $connection -Name 'InternetMessage')
+                Message = $connection.Message
             }
         }
         [void]$roamErrors.Add("$($candidate.SSID): $($connection.Message)")
     }
-    if ($roamErrors.Count -gt 0) {
-        return [pscustomobject]@{
-            Action = "Error"; Success = $false
-            Message = "No se pudo cambiar a una alternativa conocida. $($roamErrors -join ' | ')"
-        }
-    }
-
     if ($AllowUnknown -and $null -ne $bestUnknown) {
         $margin = if ($CurrentHealthy) { 20 } else { 10 }
         $minimumSignal = if ($CurrentHealthy) { 60 } else { 50 }
@@ -612,6 +641,12 @@ function Invoke-WiFiRoam {
         }
     }
 
+    if ($roamErrors.Count -gt 0) {
+        return [pscustomobject]@{
+            Action = "Error"; Success = $false
+            Message = "No se pudo cambiar a una alternativa conocida. $($roamErrors -join ' | ')"
+        }
+    }
     return [pscustomobject]@{ Action = "None"; Success = $true; Message = "No hay una alternativa que cumpla el margen de señal." }
 }
 
@@ -662,6 +697,11 @@ function Invoke-AutoWorkflow {
             [void]$errors.Add("$($candidate.SSID): $($connection.Message)")
             continue
         }
+        $connectionInternet = Get-PayloadValue -Payload $connection -Name 'InternetOnline'
+        if ($null -eq $connectionInternet -or -not [bool]$connectionInternet) {
+            [void]$errors.Add("$($candidate.SSID): Wi-Fi asociado, pero sin acceso a Internet")
+            continue
+        }
 
         $optimization = $null
         $optimizationError = $null
@@ -676,6 +716,9 @@ function Invoke-AutoWorkflow {
             Success = $true; SSID = [string]$candidate.SSID; ProfileName = [string]$candidate.ProfileName
             AdapterName = [string]$AdapterName; Signal = [int]$candidate.Signal
             LockApplied = [bool]$connection.LockApplied; Current = $connection.Current
+            InternetOnline = [bool](Get-PayloadValue -Payload $connection -Name 'InternetOnline')
+            InternetSource = [string](Get-PayloadValue -Payload $connection -Name 'InternetSource')
+            InternetMessage = [string](Get-PayloadValue -Payload $connection -Name 'InternetMessage')
             Optimization = $optimization; OptimizationError = $optimizationError
             Networks = $networks; Message = $message
         }
@@ -776,23 +819,96 @@ function Get-LinkStatistics {
     }
     return [pscustomobject]@{
         LinkMbps = $linkMbps; RxBytes = $received; TxBytes = $sent; Timestamp = [DateTime]::UtcNow
+        StatsAvailable = ($null -ne $stats)
     }
+}
+
+function Convert-MbpsToKBps {
+    param([double]$Mbps)
+    if ($Mbps -le 0 -or [double]::IsNaN($Mbps) -or [double]::IsInfinity($Mbps)) { return 0.0 }
+    # 1 Mbps = 1.000.000 bits/s; KB/s aquí significa KiB/s (1.024 bytes).
+    return ($Mbps * 1000000.0 / 8.0) / 1024.0
 }
 
 function Get-AdapterRateDelta {
     param([object]$Current, [object]$Previous)
     $rxMbps = 0.0
     $txMbps = 0.0
-    if ($null -ne $Current -and $null -ne $Previous) {
+    $valid = $false
+    $counterReset = $false
+    $currentAvailable = ($null -ne $Current -and [bool](Get-PayloadValue -Payload $Current -Name 'StatsAvailable'))
+    $previousAvailable = ($null -ne $Previous -and [bool](Get-PayloadValue -Payload $Previous -Name 'StatsAvailable'))
+    if ($currentAvailable -and $previousAvailable) {
         $elapsed = ($Current.Timestamp - $Previous.Timestamp).TotalSeconds
         if ($elapsed -gt 0) {
             $rxBytesDelta = ([double]$Current.RxBytes) - ([double]$Previous.RxBytes)
             $txBytesDelta = ([double]$Current.TxBytes) - ([double]$Previous.TxBytes)
-            $rxMbps = [math]::Max(0.0, ($rxBytesDelta * 8.0 / [double]$elapsed) / 1000000.0)
-            $txMbps = [math]::Max(0.0, ($txBytesDelta * 8.0 / [double]$elapsed) / 1000000.0)
+            if ($rxBytesDelta -ge 0 -and $txBytesDelta -ge 0) {
+                $rxMbps = ($rxBytesDelta * 8.0 / [double]$elapsed) / 1000000.0
+                $txMbps = ($txBytesDelta * 8.0 / [double]$elapsed) / 1000000.0
+                $valid = $true
+            }
+            else {
+                # Un contador reiniciado no es una tasa negativa ni una muestra válida.
+                $counterReset = $true
+            }
         }
     }
-    return [pscustomobject]@{ RxMbps = $rxMbps; TxMbps = $txMbps }
+    return [pscustomobject]@{
+        RxMbps = $rxMbps; TxMbps = $txMbps; Valid = $valid; CounterReset = $counterReset
+    }
+}
+
+function Test-InternetConnectivity {
+    # Asociar Wi-Fi no demuestra salida a Internet. Estas respuestas públicas
+    # se comprueban en el worker, nunca en el hilo de Windows Forms.
+    try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 } catch { }
+    $endpoints = @(
+        [pscustomobject]@{ Url = "https://connectivitycheck.gstatic.com/generate_204"; Kind = "204" },
+        [pscustomobject]@{ Url = "https://www.msftconnecttest.com/connecttest.txt"; Kind = "text" }
+    )
+    foreach ($endpoint in $endpoints) {
+        $request = $null
+        $response = $null
+        $reader = $null
+        try {
+            $request = [System.Net.HttpWebRequest]::Create([string]$endpoint.Url)
+            $request.Method = "GET"
+            $request.Timeout = 3000
+            $request.ReadWriteTimeout = 3000
+            $request.AllowAutoRedirect = $false
+            $request.UserAgent = "WiFi-VPN-Shield/4.0"
+            $response = $request.GetResponse()
+            $statusCode = [int]$response.StatusCode
+            if ($statusCode -eq 204 -and $endpoint.Kind -eq "204") {
+                return [pscustomobject]@{
+                    Online = $true; Source = [string]$endpoint.Url
+                    Message = "Internet alcanzable"; CheckedAt = [DateTime]::UtcNow
+                }
+            }
+            if ($statusCode -eq 200 -and $endpoint.Kind -eq "text") {
+                $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
+                $buffer = New-Object char[] 128
+                $read = $reader.Read($buffer, 0, $buffer.Length)
+                $body = if ($read -gt 0) { [string]::new($buffer, 0, $read) } else { "" }
+                if ($body -match 'Microsoft Connect Test') {
+                    return [pscustomobject]@{
+                        Online = $true; Source = [string]$endpoint.Url
+                        Message = "Internet alcanzable"; CheckedAt = [DateTime]::UtcNow
+                    }
+                }
+            }
+        }
+        catch { }
+        finally {
+            if ($null -ne $reader) { $reader.Dispose() }
+            if ($null -ne $response) { $response.Dispose() }
+        }
+    }
+    return [pscustomobject]@{
+        Online = $false; Source = ""; Message = "No se pudo confirmar acceso a Internet"
+        CheckedAt = [DateTime]::UtcNow
+    }
 }
 
 function Get-RegistrySnapshot {
@@ -1539,16 +1655,24 @@ function Queue-MonitorStatus {
         [double]$VpnRxMbps, [double]$VpnTxMbps,
         [bool]$Log, [string]$Level, [string]$Message,
         [string]$VpnServer = "", [string]$VpnLocalIP = "", [double]$VpnDurationSeconds = 0.0,
-        [string]$ProfileName = "", [bool]$AutoSwitch = $true
+        [string]$ProfileName = "", [bool]$AutoSwitch = $true,
+        [bool]$InternetOnline = $false, [string]$InternetSource = "", [string]$InternetMessage = "",
+        [bool]$WifiRateValid = $false, [bool]$VpnRateValid = $false
     )
-    $vpnRxKBps = ($VpnRxMbps * 1000.0 / 8.0) / 1024.0
-    $vpnTxKBps = ($VpnTxMbps * 1000.0 / 8.0) / 1024.0
+    $wifiRxKBps = Convert-MbpsToKBps -Mbps $RxMbps
+    $wifiTxKBps = Convert-MbpsToKBps -Mbps $TxMbps
+    $vpnRxKBps = Convert-MbpsToKBps -Mbps $VpnRxMbps
+    $vpnTxKBps = Convert-MbpsToKBps -Mbps $VpnTxMbps
     Queue-WorkerEvent -Event ([pscustomobject]@{
         Kind = "Monitor"; Action = "Monitor"; State = $State; SSID = [string]$Current.SSID
         ProfileName = $ProfileName; AutoSwitch = $AutoSwitch
         Signal = $Current.Signal; IPv4 = [string]$Current.IPv4; Gateway = [string]$Current.Gateway
+        WifiConnected = [bool]$Current.Connected; LinkHealthy = [bool]$Current.LinkHealthy
         Vpn = $VpnText; VpnUp = $VpnUp; LinkMbps = $LinkMbps
-        RxMbps = [math]::Round($RxMbps, 2); TxMbps = [math]::Round($TxMbps, 2)
+        RxMbps = [math]::Round($RxMbps, 4); TxMbps = [math]::Round($TxMbps, 4)
+        RxKBps = [math]::Round($wifiRxKBps, 3); TxKBps = [math]::Round($wifiTxKBps, 3)
+        WifiRateValid = ($WifiRateValid -and [bool]$Current.Connected); VpnRateValid = $VpnRateValid
+        InternetOnline = $InternetOnline; InternetSource = $InternetSource; InternetMessage = $InternetMessage
         VpnRxMbps = [math]::Round($VpnRxMbps, 4); VpnTxMbps = [math]::Round($VpnTxMbps, 4)
         VpnRxKBps = [math]::Round($vpnRxKBps, 2); VpnTxKBps = [math]::Round($vpnTxKBps, 2)
         VpnServer = $VpnServer; VpnLocalIP = $VpnLocalIP
@@ -1644,6 +1768,13 @@ function Start-MonitorWorker {
     $lastVpnRecovery = [DateTime]::MinValue
     $lastState = "Starting"
     $lastErrorLog = [DateTime]::MinValue
+    $internetOnline = $false
+    $internetSource = ""
+    $internetMessage = "Comprobando acceso a Internet..."
+    $internetCheckedAt = [DateTime]::MinValue
+    $internetFailures = 0
+    $nextInternetReconnect = [DateTime]::MinValue
+    $lastInternetState = $null
     $nextRoamScan = (Get-Date).AddSeconds(10)
     $nextCredentialRequest = [DateTime]::MinValue
     $lastRoamErrorLog = [DateTime]::MinValue
@@ -1658,11 +1789,13 @@ function Start-MonitorWorker {
             $rxMbps = 0.0
             $txMbps = 0.0
             $linkMbps = 0.0
+            $wifiRateValid = $false
             if ($null -ne $stats) {
                 $linkMbps = [double]$stats.LinkMbps
                 $wifiRates = Get-AdapterRateDelta -Current $stats -Previous $previousStats
                 $rxMbps = [double]$wifiRates.RxMbps
                 $txMbps = [double]$wifiRates.TxMbps
+                $wifiRateValid = [bool]$wifiRates.Valid
                 $previousStats = $stats
             }
 
@@ -1696,6 +1829,7 @@ function Start-MonitorWorker {
             }
             $vpnRxMbps = 0.0
             $vpnTxMbps = 0.0
+            $vpnRateValid = $false
             if ($vpnUp) {
                 if ($previousVpnName -cne $vpnName) { $previousVpnStats = $null }
                 $previousVpnName = $vpnName
@@ -1704,6 +1838,7 @@ function Start-MonitorWorker {
                     $vpnRates = Get-AdapterRateDelta -Current $vpnStats -Previous $previousVpnStats
                     $vpnRxMbps = [double]$vpnRates.RxMbps
                     $vpnTxMbps = [double]$vpnRates.TxMbps
+                    $vpnRateValid = [bool]$vpnRates.Valid
                     $previousVpnStats = $vpnStats
                 }
                 catch {
@@ -1724,8 +1859,28 @@ function Start-MonitorWorker {
             $vpnServer = if ($null -ne $vpnDetails) { [string](Get-PayloadValue -Payload $vpnDetails -Name 'Server') } else { "" }
             $vpnLocalIP = if ($null -ne $vpnDetails) { [string](Get-PayloadValue -Payload $vpnDetails -Name 'LocalIP') } else { "" }
 
+            if ($internetCheckedAt -eq [DateTime]::MinValue -or ((Get-Date) - $internetCheckedAt).TotalSeconds -ge 15) {
+                $internetCheckedAt = Get-Date
+                try {
+                    $connectivity = Test-InternetConnectivity
+                    $internetOnline = [bool]$connectivity.Online
+                    $internetSource = [string]$connectivity.Source
+                    $internetMessage = [string]$connectivity.Message
+                }
+                catch {
+                    $internetOnline = $false
+                    $internetSource = ""
+                    $internetMessage = "No se pudo comprobar el acceso a Internet"
+                }
+                if ($internetOnline) { $internetFailures = 0 } else { $internetFailures++ }
+                if ($lastInternetState -ne $internetOnline) {
+                    $lastInternetState = $internetOnline
+                    if ($internetOnline) { Write-WorkerLog "Acceso a Internet confirmado." "SUCCESS" }
+                    else { Write-WorkerLog "No se confirma acceso a Internet; la asociación Wi-Fi no es suficiente." "WARN" }
+                }
+            }
             $wifiOk = ($current.Connected -and $current.SSID -ceq $SSID -and $current.LinkHealthy)
-            $state = if ($wifiOk) { "Connected" } else { "Warning" }
+            $state = if ($wifiOk -and $internetOnline) { "Connected" } elseif ($wifiOk) { "NoInternet" } else { "Warning" }
             $eventLog = $false
             $eventLevel = "INFO"
             $eventMessage = ""
@@ -1748,6 +1903,12 @@ function Start-MonitorWorker {
                     $SSID = [string]$roam.SSID
                     $ProfileName = [string]$roam.ProfileName
                     if ($null -ne $roam.Current) { $current = $roam.Current }
+                    $roamInternet = Get-PayloadValue -Payload $roam -Name 'InternetOnline'
+                    if ($null -ne $roamInternet) {
+                        $internetOnline = [bool]$roamInternet
+                        $internetSource = [string](Get-PayloadValue -Payload $roam -Name 'InternetSource')
+                        $internetMessage = [string](Get-PayloadValue -Payload $roam -Name 'InternetMessage')
+                    }
                     $previousStats = $null
                     $failures = 0; $reconnectAttempts = 0; $nextReconnect = [DateTime]::MinValue
                     $nextRoamScan = $roamNow.AddSeconds(45)
@@ -1759,6 +1920,8 @@ function Start-MonitorWorker {
                     Queue-WorkerEvent -Event ([pscustomobject]@{
                         Kind = "Roam"; Action = "Roam"; SSID = $SSID; ProfileName = $ProfileName
                         Signal = [int]$roam.Signal; AdapterName = [string]$AdapterName
+                        Current = $current; WifiConnected = [bool]$current.Connected; LinkHealthy = [bool]$current.LinkHealthy
+                        InternetOnline = $internetOnline; InternetSource = $internetSource; InternetMessage = $internetMessage
                         Log = $false; Level = "INFO"; Message = $eventMessage
                     })
                     Flush-WorkerEvents
@@ -1795,15 +1958,26 @@ function Start-MonitorWorker {
                     Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
                         -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
                         -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
-                        -ProfileName $ProfileName -AutoSwitch $AutoSwitch -Log $eventLog -Level $eventLevel -Message $eventMessage
+                        -ProfileName $ProfileName -AutoSwitch $AutoSwitch -InternetOnline $internetOnline -InternetSource $internetSource -InternetMessage $internetMessage -WifiRateValid $wifiRateValid -VpnRateValid $vpnRateValid -Log $eventLog -Level $eventLevel -Message $eventMessage
                     Flush-WorkerEvents
                     $eventLog = $false
                     $result = Connect-ToTarget -SSID $SSID -ProfileName $ProfileName -AdapterName $AdapterName
                     Flush-WorkerEvents
                     if ($result.Success) {
                         if ($null -ne $result.Current) { $current = $result.Current }
+                        $resultInternet = Get-PayloadValue -Payload $result -Name 'InternetOnline'
+                        $internetOnline = [bool]$resultInternet
+                        $internetSource = [string](Get-PayloadValue -Payload $result -Name 'InternetSource')
+                        $internetMessage = [string](Get-PayloadValue -Payload $result -Name 'InternetMessage')
                         $failures = 0; $reconnectAttempts = 0; $nextReconnect = [DateTime]::MinValue
-                        $state = "Connected"; $eventLog = $true; $eventLevel = "SUCCESS"; $eventMessage = "Conexión Wi-Fi restablecida."
+                        $state = if ($internetOnline) { "Connected" } else { "NoInternet" }
+                        $eventLog = $true
+                        if ($internetOnline) {
+                            $eventLevel = "SUCCESS"; $eventMessage = "Wi-Fi e Internet restablecidos."
+                        }
+                        else {
+                            $eventLevel = "WARN"; $eventMessage = "Wi-Fi restablecido, pero Internet no está confirmado."
+                        }
                     }
                     else {
                         $reconnectAttempts++
@@ -1813,7 +1987,7 @@ function Start-MonitorWorker {
                             Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
                                 -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
                                 -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
-                                -ProfileName $ProfileName -AutoSwitch $AutoSwitch -Log $true -Level "WARN" -Message $eventMessage
+                                -ProfileName $ProfileName -AutoSwitch $AutoSwitch -InternetOnline $internetOnline -InternetSource $internetSource -InternetMessage $internetMessage -WifiRateValid $wifiRateValid -VpnRateValid $vpnRateValid -Log $true -Level "WARN" -Message $eventMessage
                             Flush-WorkerEvents
                             $eventLog = $false
                             try {
@@ -1830,10 +2004,47 @@ function Start-MonitorWorker {
             }
             else {
                 if ($failures -gt 0 -or $lastState -ne "Connected") {
-                    $eventLog = $true; $eventLevel = "SUCCESS"; $eventMessage = "Enlace Wi-Fi saludable con '$SSID'."
+                    $eventLog = $true
+                    if ($internetOnline) {
+                        $eventLevel = "SUCCESS"; $eventMessage = "Wi-Fi e Internet saludables con '$SSID'."
+                    }
+                    else {
+                        $eventLevel = "WARN"; $eventMessage = "Wi-Fi asociado a '$SSID', pero Internet no está alcanzable."
+                    }
                 }
                 $failures = 0; $reconnectAttempts = 0
-                $state = "Connected"
+                $state = if ($internetOnline) { "Connected" } else { "NoInternet" }
+            }
+
+            if ($wifiOk -and -not $internetOnline -and $internetFailures -ge 2 -and (Get-Date) -ge $nextInternetReconnect) {
+                $nextInternetReconnect = (Get-Date).AddSeconds(60)
+                Write-WorkerLog "Wi-Fi asociado pero sin Internet; reintentando conexión completa a '$SSID'." "CYAN"
+                $result = Connect-ToTarget -SSID $SSID -ProfileName $ProfileName -AdapterName $AdapterName -ForceReconnect
+                Flush-WorkerEvents
+                $resultInternet = Get-PayloadValue -Payload $result -Name 'InternetOnline'
+                if ($result.Success) {
+                    if ($null -ne $result.Current) {
+                        $current = $result.Current
+                        $wifiOk = ($current.Connected -and $current.SSID -ceq $SSID -and $current.LinkHealthy)
+                    }
+                    $internetOnline = [bool]$resultInternet
+                    $internetSource = [string](Get-PayloadValue -Payload $result -Name 'InternetSource')
+                    $internetMessage = [string](Get-PayloadValue -Payload $result -Name 'InternetMessage')
+                    $internetFailures = if ($internetOnline) { 0 } else { 1 }
+                    $failures = 0; $reconnectAttempts = 0
+                    $state = if ($internetOnline) { "Connected" } else { "NoInternet" }
+                    $eventLog = $true
+                    if ($internetOnline) {
+                        $eventLevel = "SUCCESS"; $eventMessage = "Conexión completa restablecida: Wi-Fi e Internet."
+                    }
+                    else {
+                        $eventLevel = "WARN"; $eventMessage = "Wi-Fi reconectado, pero Internet sigue sin confirmarse."
+                    }
+                }
+                else {
+                    $state = "NoInternet"; $eventLog = $true; $eventLevel = "WARN"
+                    $eventMessage = "No se pudo restablecer la conexión completa con '$SSID'."
+                }
             }
 
             # Si la VPN tuvo conexión y después desaparece, se recuperan solo
@@ -1849,7 +2060,7 @@ function Start-MonitorWorker {
             Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
                 -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
                 -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
-                -ProfileName $ProfileName -AutoSwitch $AutoSwitch -Log $eventLog -Level $eventLevel -Message $eventMessage
+                -ProfileName $ProfileName -AutoSwitch $AutoSwitch -InternetOnline $internetOnline -InternetSource $internetSource -InternetMessage $internetMessage -WifiRateValid $wifiRateValid -VpnRateValid $vpnRateValid -Log $eventLog -Level $eventLevel -Message $eventMessage
             Flush-WorkerEvents
             $lastState = $state
         }
@@ -1895,15 +2106,27 @@ if ($Mode -ne "UI") {
         if ($payloadJson.StartsWith("base64:")) {
             $payloadJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payloadJson.Substring(7)))
         }
-        $payload = ConvertFrom-Json -InputObject $payloadJson
-        # Algunas versiones de PowerShell deserializan el objeto dentro de un
-        # Start-Job como una cadena JSON. Si ocurre, se decodifica una vez más;
-        # el límite evita bucles con texto que no sea JSON válido.
-        for ($payloadPass = 0; $payloadPass -lt 3 -and $payload -is [string]; $payloadPass++) {
-            try { $payload = ConvertFrom-Json -InputObject $payload }
-            catch { break }
+        # Un payload vacío es un objeto, no una cadena que tenga que interpretarse
+        # como SSID o perfil. Esto también evita el diagnóstico JSON=2 de workers
+        # que recibían el valor predeterminado del parámetro.
+        if ($payloadJson -eq '{}') {
+            $payload = @{}
         }
-        if ($Mode -in @('Connect', 'Monitor', 'Auto', 'Disconnect')) {
+        else {
+            $payload = ConvertFrom-Json -InputObject $payloadJson
+            # Algunas versiones de PowerShell devuelven una cadena JSON anidada.
+            for ($payloadPass = 0; $payloadPass -lt 3 -and $payload -is [string]; $payloadPass++) {
+                $nestedJson = $payload.Trim()
+                if ($nestedJson -eq '{}') { $payload = @{}; break }
+                try { $payload = ConvertFrom-Json -InputObject $nestedJson }
+                catch { break }
+            }
+        }
+        if ($null -eq $payload) { throw "El payload del worker es JSON null; se espera un objeto." }
+        if ($payload -is [string] -or $payload -is [System.Array] -or $payload -is [System.ValueType]) {
+            throw "El payload del worker no es un objeto JSON válido."
+        }
+        if ($Mode -in @('Connect', 'Monitor', 'Auto', 'Disconnect', 'Scan', 'Speed', 'InternetMonitor')) {
             $payloadSSID = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
             $payloadProfile = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
             if ([string]::IsNullOrWhiteSpace($payloadProfile)) {
@@ -1915,13 +2138,23 @@ if ($Mode -ne "UI") {
                 else { $payloadKeys = @($payload.PSObject.Properties | ForEach-Object { $_.Name }) }
             }
             catch { }
-            $payloadType = if ($null -eq $payload) { "null" } else { $payload.GetType().FullName }
-            Write-WorkerLog "Payload recibido: Mode=$Mode; tipo=$payloadType; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
+            $payloadType = $payload.GetType().FullName
+            $encodedTransport = $Payload.StartsWith('base64:')
+            Write-WorkerLog "Payload recibido: Mode=$Mode; transporteCodificado=$encodedTransport; tipo=$payloadType; claves=[$($payloadKeys -join ', ')]; SSID='$payloadSSID'; Perfil='$payloadProfile'; JSON=$($payloadJson.Length) caracteres." "INFO"
         }
         switch ($Mode) {
             "Auto" {
                 $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
                 $result = Invoke-AutoWorkflow -AdapterName $adapterName
+                if ($null -eq (Get-PayloadValue -Payload $result -Name 'Current')) {
+                    $result | Add-Member -NotePropertyName Current -Value (Get-CurrentWiFiInfo -AdapterName $adapterName) -Force
+                }
+                if ($null -eq (Get-PayloadValue -Payload $result -Name 'InternetOnline')) {
+                    $connectivity = Test-InternetConnectivity
+                    $result | Add-Member -NotePropertyName InternetOnline -Value ([bool]$connectivity.Online) -Force
+                    $result | Add-Member -NotePropertyName InternetSource -Value ([string]$connectivity.Source) -Force
+                    $result | Add-Member -NotePropertyName InternetMessage -Value ([string]$connectivity.Message) -Force
+                }
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Auto" -Success $result.Success -Message $result.Message -Data $result
             }
@@ -1937,9 +2170,14 @@ if ($Mode -ne "UI") {
                     AdapterDescription = if ($null -ne $adapter) { [string]$adapter.InterfaceDescription } else { "" }
                     LinkSpeed = if ($null -ne $adapter) { [string]$adapter.LinkSpeed } else { "" }
                     Networks = $networks
+                    Current = Get-CurrentWiFiInfo -AdapterName $(if ($null -ne $adapter) { [string]$adapter.Name } else { "" })
                     OS = Get-OSInfo
                     HasBackup = Test-Path -Path $backupPath
                 }
+                $connectivity = Test-InternetConnectivity
+                $data | Add-Member -NotePropertyName InternetOnline -Value ([bool]$connectivity.Online) -Force
+                $data | Add-Member -NotePropertyName InternetSource -Value ([string]$connectivity.Source) -Force
+                $data | Add-Member -NotePropertyName InternetMessage -Value ([string]$connectivity.Message) -Force
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Scan" -Success $true -Message "Escaneo completado." -Data $data
             }
@@ -2036,17 +2274,19 @@ Add-Type -AssemblyName System.Net
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:ScriptPath = $PSCommandPath
-$script:IcoDot = [string][char]0x25CF
-$script:IcoOk = [string][char]0x2713
-$script:IcoX = [string][char]0x2715
-$script:IcoPlay = [string][char]0x25B6
-$script:IcoStop = [string][char]0x25A0
-$script:IcoGear = [string][char]0x2699
-$script:IcoBolt = [string][char]0x26A1
-$script:IcoRefresh = [string][char]0x21BB
-$script:IcoInfo = [string][char]0x2139
-$script:IcoSave = [string][char]0x2193
-$script:IcoCopy = [string][char]0x2261
+# Los controles estándar usan marcas ASCII para no depender de glifos de
+# Segoe UI Symbol. El único icono gráfico es Draw-ConnectionIcon (GDI+).
+$script:IcoDot = "*"
+$script:IcoOk = "[OK]"
+$script:IcoX = "[X]"
+$script:IcoPlay = "[>]"
+$script:IcoStop = "[_]"
+$script:IcoGear = "[CFG]"
+$script:IcoBolt = "[!]"
+$script:IcoRefresh = "[R]"
+$script:IcoInfo = "[i]"
+$script:IcoSave = "[S]"
+$script:IcoCopy = "[C]"
 
 $script:LogBox = $null
 $script:LogHistory = New-Object System.Collections.Generic.List[string]
@@ -2090,11 +2330,11 @@ $script:ResumeMonitoringAfterConnect = $false
 $script:ResumeInternetAfterConnect = $false
 $script:CredentialPreviousSSID = $null
 $script:CredentialPreviousProfile = $null
-$script:LinkText = "Wi-Fi nominal: --"
-$script:RxText = "Wi-Fi RX: --"
-$script:TxText = "Wi-Fi TX: --"
+$script:LinkText = "Wi-Fi: --"
+$script:RxText = "RX: --"
+$script:TxText = "TX: --"
 $script:InternetMonitoring = $false
-$script:InternetText = "Internet real ↓: sin medir"
+$script:InternetText = "Internet ↓: sin medir"
 $script:SpeedTestText = "Prueba: sin medir"
 $script:AutoStarted = $false
 $script:AutoPendingStart = $false
@@ -2113,6 +2353,18 @@ $script:VpnLocalIP = ""
 $script:VpnConnectedSince = [DateTime]::MinValue
 $script:VpnDurationSeconds = 0.0
 $script:VpnDetailsLabel = $null
+$script:ConnectionIconPanel = $null
+$script:ConnectionLabel = $null
+$script:ConnectionState = "Checking"
+$script:ConnectionChecked = $false
+$script:WifiAssociated = $false
+$script:LinkHealthy = $false
+$script:InternetReachable = $false
+$script:InternetChecked = $false
+$script:VpnRateValid = $false
+$script:WiFiRxKBps = 0.0
+$script:WiFiTxKBps = 0.0
+$script:WiFiSampleValid = $false
 
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
@@ -2140,6 +2392,85 @@ function Write-Log {
         $script:LogBox.AppendText($line + "`r`n")
     }
     if ($null -ne $script:ChkAutoScroll -and $script:ChkAutoScroll.Checked) { $script:LogBox.ScrollToCaret() }
+}
+
+function Update-ConnectionUI {
+    if (-not $script:ConnectionChecked) { $script:ConnectionState = "Checking" }
+    elseif ($script:WifiAssociated -and -not $script:LinkHealthy) { $script:ConnectionState = "LinkUnhealthy" }
+    elseif ($script:WifiAssociated -and $script:LinkHealthy -and -not $script:InternetChecked) { $script:ConnectionState = "CheckingInternet" }
+    elseif ($script:WifiAssociated -and $script:LinkHealthy -and $script:InternetReachable) { $script:ConnectionState = "Online" }
+    elseif ($script:WifiAssociated -and $script:LinkHealthy) { $script:ConnectionState = "NoInternet" }
+    elseif ($script:InternetReachable) { $script:ConnectionState = "InternetOnly" }
+    else { $script:ConnectionState = "Disconnected" }
+
+    $text = "Comprobando Internet..."
+    $color = [System.Drawing.Color]::FromArgb(148, 163, 184)
+    if ($script:ConnectionState -eq "Online") {
+        $text = "Wi-Fi saludable + Internet"; $color = [System.Drawing.Color]::FromArgb(52, 211, 153)
+    }
+    elseif ($script:ConnectionState -eq "NoInternet") {
+        $text = "Wi-Fi saludable; sin Internet"; $color = [System.Drawing.Color]::FromArgb(251, 191, 36)
+    }
+    elseif ($script:ConnectionState -eq "LinkUnhealthy") {
+        $text = "Wi-Fi asociado; enlace inestable"; $color = [System.Drawing.Color]::FromArgb(248, 113, 113)
+    }
+    elseif ($script:ConnectionState -eq "InternetOnly") {
+        $text = "Internet confirmado; Wi-Fi no asociado"; $color = [System.Drawing.Color]::FromArgb(34, 211, 238)
+    }
+    elseif ($script:ConnectionState -eq "Disconnected") {
+        $text = "Wi-Fi desconectado"; $color = [System.Drawing.Color]::FromArgb(248, 113, 113)
+    }
+    if ($null -ne $script:ConnectionLabel) {
+        $script:ConnectionLabel.Text = $text
+        $script:ConnectionLabel.ForeColor = $color
+    }
+    if ($null -ne $script:ConnectionIconPanel) { $script:ConnectionIconPanel.Invalidate() }
+}
+
+function Update-ConnectionFromPayload {
+    param([object]$Payload)
+    if ($null -eq $Payload) { return }
+    $internetValue = Get-PayloadValue -Payload $Payload -Name 'InternetOnline'
+    if ($null -ne $internetValue) {
+        $script:InternetReachable = [bool]$internetValue
+        $script:InternetChecked = $true
+        $script:ConnectionChecked = $true
+    }
+    $current = Get-PayloadValue -Payload $Payload -Name 'Current'
+    $wifiValue = $null
+    $linkValue = $null
+    if ($null -ne $current) {
+        $wifiValue = Get-PayloadValue -Payload $current -Name 'Connected'
+        $linkValue = Get-PayloadValue -Payload $current -Name 'LinkHealthy'
+    }
+    if ($null -eq $wifiValue) { $wifiValue = Get-PayloadValue -Payload $Payload -Name 'WifiConnected' }
+    if ($null -eq $linkValue) { $linkValue = Get-PayloadValue -Payload $Payload -Name 'LinkHealthy' }
+    if ($null -ne $wifiValue) {
+        $script:WifiAssociated = [bool]$wifiValue
+        $script:ConnectionChecked = $true
+    }
+    if ($null -ne $linkValue) {
+        $script:LinkHealthy = [bool]$linkValue
+        $script:ConnectionChecked = $true
+    }
+    if (-not $script:WifiAssociated) { $script:LinkHealthy = $false }
+    Update-ConnectionUI
+}
+
+function Get-ConnectionStateText {
+    if (-not $script:ConnectionChecked) { return "Internet: por comprobar" }
+    if (-not $script:WifiAssociated) {
+        if ($script:InternetChecked -and $script:InternetReachable) { return "Wi-Fi: no asociado; Internet: confirmado" }
+        if ($script:InternetChecked) { return "Wi-Fi: no asociado; Internet: no confirmado" }
+        return "Wi-Fi: no asociado; Internet: por comprobar"
+    }
+    if (-not $script:LinkHealthy) {
+        $internetText = if (-not $script:InternetChecked) { "por comprobar" } elseif ($script:InternetReachable) { "confirmado" } else { "no confirmado" }
+        return "Wi-Fi: asociado; enlace inestable; Internet: $internetText"
+    }
+    if (-not $script:InternetChecked) { return "Wi-Fi: saludable; Internet: por comprobar" }
+    if (-not $script:InternetReachable) { return "Wi-Fi: saludable; Internet: no confirmado" }
+    return "Wi-Fi: saludable; Internet: confirmado"
 }
 
 function Update-StatusUI {
@@ -2180,8 +2511,11 @@ function Update-VpnDetailsUI {
 function Update-GraphSummary {
     if ($null -eq $script:GraphSummaryLabel) { return }
     $parts = New-Object System.Collections.Generic.List[string]
-    if ($script:InternetSampleValid) { [void]$parts.Add("Internet real ↓: $([math]::Round($script:InternetKBps, 1)) KB/s") }
-    if ($script:VpnSampleValid) {
+    if ($script:WiFiSampleValid) {
+        [void]$parts.Add("Wi-Fi RX/TX: $([math]::Round($script:WiFiRxKBps, 2)) / $([math]::Round($script:WiFiTxKBps, 2)) KB/s")
+    }
+    if ($script:InternetSampleValid) { [void]$parts.Add("Internet ↓: $([math]::Round($script:InternetKBps, 1)) KB/s") }
+    if ($script:VpnRateValid) {
         [void]$parts.Add("VPN ↓: $([math]::Round($script:VpnRxKBps, 1)) KB/s | ↑: $([math]::Round($script:VpnTxKBps, 1)) KB/s")
     }
     if ($parts.Count -eq 0) { $script:GraphSummaryLabel.Text = "Esperando mediciones reales..." }
@@ -2192,17 +2526,67 @@ function Update-GraphSummary {
 function Add-GraphSample {
     param(
         [double]$InternetKBps = 0.0, [double]$VpnRxKBps = 0.0, [double]$VpnTxKBps = 0.0,
-        [bool]$HasInternet = $false, [bool]$HasVpn = $false
+        [double]$WiFiRxKBps = 0.0, [double]$WiFiTxKBps = 0.0,
+        [bool]$HasWiFi = $false, [bool]$HasInternet = $false, [bool]$HasVpn = $false
     )
     $sample = [pscustomobject]@{
         Timestamp = [DateTime]::UtcNow; InternetKBps = $InternetKBps
+        WiFiRxKBps = $WiFiRxKBps; WiFiTxKBps = $WiFiTxKBps
         VpnRxKBps = $VpnRxKBps; VpnTxKBps = $VpnTxKBps
-        HasInternet = $HasInternet; HasVpn = $HasVpn
+        HasWiFi = $HasWiFi; HasInternet = $HasInternet; HasVpn = $HasVpn
     }
     [void]$script:GraphSamples.Add($sample)
     while ($script:GraphSamples.Count -gt 120) { $script:GraphSamples.RemoveAt(0) }
     Update-GraphSummary
     if ($null -ne $script:GraphPanel) { $script:GraphPanel.Invalidate() }
+}
+
+function Draw-ConnectionIcon {
+    param([System.Drawing.Graphics]$Graphics, [System.Drawing.Rectangle]$Bounds, [string]$State)
+    $color = [System.Drawing.Color]::FromArgb(148, 163, 184)
+    if ($State -eq "Online") { $color = [System.Drawing.Color]::FromArgb(52, 211, 153) }
+    elseif ($State -eq "NoInternet") { $color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
+    elseif ($State -eq "LinkUnhealthy") { $color = [System.Drawing.Color]::FromArgb(248, 113, 113) }
+    elseif ($State -eq "Disconnected") { $color = [System.Drawing.Color]::FromArgb(248, 113, 113) }
+    elseif ($State -eq "InternetOnly") { $color = [System.Drawing.Color]::FromArgb(34, 211, 238) }
+    $pen = New-Object System.Drawing.Pen($color, 2)
+    $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    try {
+        $centerX = $Bounds.Left + 16
+        $centerY = $Bounds.Bottom - 7
+        foreach ($radius in @(6, 11, 16)) {
+            $Graphics.DrawArc($pen, [float]($centerX - $radius), [float]($centerY - $radius), [float]($radius * 2), [float]($radius * 2), [float]180, [float]180)
+        }
+        $Graphics.FillEllipse($pen.Brush, [float]($centerX - 2), [float]($centerY - 2), [float]4, [float]4)
+
+        $markX = $Bounds.Right - 8
+        $markY = $Bounds.Top + 10
+        if ($State -eq "Online") {
+            $Graphics.DrawLine($pen, [float]($markX - 7), [float]$markY, [float]($markX - 2), [float]($markY + 5))
+            $Graphics.DrawLine($pen, [float]($markX - 2), [float]($markY + 5), [float]($markX + 6), [float]($markY - 5))
+        }
+        elseif ($State -eq "NoInternet") {
+            $Graphics.DrawLine($pen, [float]$markX, [float]$markY, [float]$markX, [float]($markY + 8))
+            $Graphics.FillEllipse($pen.Brush, [float]($markX - 1.5), [float]($markY + 11), [float]3, [float]3)
+        }
+        elseif ($State -eq "LinkUnhealthy") {
+            $Graphics.DrawLine($pen, [float]($markX - 5), [float]$markY, [float]($markX + 5), [float]($markY + 10))
+            $Graphics.DrawLine($pen, [float]($markX + 5), [float]$markY, [float]($markX - 5), [float]($markY + 10))
+        }
+        elseif ($State -eq "Disconnected") {
+            $Graphics.DrawLine($pen, [float]($Bounds.Left + 3), [float]($Bounds.Top + 3), [float]($Bounds.Right - 3), [float]($Bounds.Bottom - 3))
+        }
+        elseif ($State -eq "InternetOnly") {
+            $Graphics.DrawEllipse($pen, [float]($markX - 7), [float]($markY - 7), [float]14, [float]14)
+            $Graphics.DrawLine($pen, [float]($markX - 7), [float]$markY, [float]($markX + 7), [float]$markY)
+            $Graphics.DrawLine($pen, [float]$markX, [float]($markY - 7), [float]$markX, [float]($markY + 7))
+        }
+        else {
+            $Graphics.DrawEllipse($pen, [float]($markX - 5), [float]($markY - 5), [float]10, [float]10)
+        }
+    }
+    finally { $pen.Dispose() }
 }
 
 function Draw-Graph {
@@ -2222,13 +2606,19 @@ function Draw-Graph {
         $plotLeft = 58
         $plotRight = [math]::Max($plotLeft + 20, $Bounds.Width - 12)
         $plotTop = 36
-        $plotBottom = [math]::Max($plotTop + 20, $Bounds.Height - 43)
+        $plotBottom = [math]::Max($plotTop + 20, $Bounds.Height - 58)
         $plotWidth = $plotRight - $plotLeft
         $plotHeight = $plotBottom - $plotTop
         if ($plotWidth -lt 20 -or $plotHeight -lt 20) { return }
 
         $maxValue = 10.0
+        $hasValidSeries = $false
         foreach ($sample in $script:GraphSamples) {
+            if ($sample.HasWiFi -or $sample.HasInternet -or $sample.HasVpn) { $hasValidSeries = $true }
+            if ($sample.HasWiFi) {
+                if ($sample.WiFiRxKBps -gt $maxValue) { $maxValue = [double]$sample.WiFiRxKBps }
+                if ($sample.WiFiTxKBps -gt $maxValue) { $maxValue = [double]$sample.WiFiTxKBps }
+            }
             if ($sample.HasInternet -and $sample.InternetKBps -gt $maxValue) { $maxValue = [double]$sample.InternetKBps }
             if ($sample.HasVpn) {
                 if ($sample.VpnRxKBps -gt $maxValue) { $maxValue = [double]$sample.VpnRxKBps }
@@ -2245,8 +2635,8 @@ function Draw-Graph {
         }
 
         $count = $script:GraphSamples.Count
-        if ($count -eq 0) {
-            $Graphics.DrawString("Esperando mediciones reales...", $smallFont, $smallBrush, $plotLeft + 8, ($plotTop + ($plotHeight / 2.0)))
+        if (-not $hasValidSeries) {
+            $Graphics.DrawString("Esperando mediciones reales; inicia la vigilancia", $smallFont, $smallBrush, $plotLeft + 8, ($plotTop + ($plotHeight / 2.0)))
         }
         else {
             $graphEnd = $script:GraphSamples[$count - 1].Timestamp
@@ -2259,8 +2649,10 @@ function Draw-Graph {
                 $graphStart = $firstTimestamp; $graphSpan = [math]::Max(1.0, $sampleSpan)
             }
             $series = @(
-                @{ Name = "Internet"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238); Kind = "Internet" },
-                @{ Name = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153); Kind = "VpnRx" },
+                @{ Name = "WiFi RX"; Color = [System.Drawing.Color]::FromArgb(96, 165, 250); Kind = "WiFiRx" },
+                @{ Name = "WiFi TX"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238); Kind = "WiFiTx" },
+                @{ Name = "Internet"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153); Kind = "Internet" },
+                @{ Name = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(167, 139, 250); Kind = "VpnRx" },
                 @{ Name = "VPN TX"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36); Kind = "VpnTx" }
             )
             foreach ($item in $series) {
@@ -2269,7 +2661,13 @@ function Draw-Graph {
                     $sample = $script:GraphSamples[$i]
                     $hasValue = $false
                     $value = 0.0
-                    if ($item.Kind -eq "Internet") {
+                    if ($item.Kind -eq "WiFiRx") {
+                        $hasValue = [bool]$sample.HasWiFi; $value = [double]$sample.WiFiRxKBps
+                    }
+                    elseif ($item.Kind -eq "WiFiTx") {
+                        $hasValue = [bool]$sample.HasWiFi; $value = [double]$sample.WiFiTxKBps
+                    }
+                    elseif ($item.Kind -eq "Internet") {
                         $hasValue = [bool]$sample.HasInternet; $value = [double]$sample.InternetKBps
                     }
                     elseif ($item.Kind -eq "VpnRx") {
@@ -2328,30 +2726,43 @@ function Draw-Graph {
         }
 
         if ($Bounds.Width -ge 500) {
-            $currentText = if ($script:InternetSampleValid) {
+            $currentText = if ($script:WiFiSampleValid) {
+                "Wi-Fi RX $([math]::Round($script:WiFiRxKBps, 2)) | TX $([math]::Round($script:WiFiTxKBps, 2)) KB/s"
+            }
+            elseif ($script:InternetSampleValid) {
                 "Internet ↓ $([math]::Round($script:InternetKBps, 1)) KB/s"
-            } else { "Sin medición de Internet" }
-            $Graphics.DrawString($currentText, $valueFont, $titleBrush, [float]($Bounds.Width - 245), 6)
+            }
+            else { "Sin mediciones de tráfico" }
+            $Graphics.DrawString($currentText, $valueFont, $titleBrush, [float]($Bounds.Width - 330), 6)
         }
 
-        $legendY = $Bounds.Height - 25
+        $legendY = $Bounds.Height - 45
         $legendX = 12
-        $internetLegend = if ($script:InternetSampleValid) { [math]::Round($script:InternetKBps, 1) } else { 0 }
-        $vpnRxLegend = if ($script:VpnSampleValid) { [math]::Round($script:VpnRxKBps, 1) } else { 0 }
-        $vpnTxLegend = if ($script:VpnSampleValid) { [math]::Round($script:VpnTxKBps, 1) } else { 0 }
+        $wifiRxLegend = if ($script:WiFiSampleValid) { [string][math]::Round($script:WiFiRxKBps, 2) } else { "--" }
+        $wifiTxLegend = if ($script:WiFiSampleValid) { [string][math]::Round($script:WiFiTxKBps, 2) } else { "--" }
+        $internetLegend = if ($script:InternetSampleValid) { [string][math]::Round($script:InternetKBps, 1) } else { "--" }
+        $vpnRxLegend = if ($script:VpnRateValid) { [string][math]::Round($script:VpnRxKBps, 2) } else { "--" }
+        $vpnTxLegend = if ($script:VpnRateValid) { [string][math]::Round($script:VpnTxKBps, 2) } else { "--" }
         $legends = @(
-            @{ Text = "Internet ↓ $internetLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238) },
-            @{ Text = "VPN RX ↓ $vpnRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153) },
-            @{ Text = "VPN TX ↑ $vpnTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
+            @{ Text = "WiFi RX $wifiRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(96, 165, 250) },
+            @{ Text = "WiFi TX $wifiTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238) },
+            @{ Text = "Internet $internetLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153) },
+            @{ Text = "VPN RX $vpnRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(167, 139, 250) },
+            @{ Text = "VPN TX $vpnTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
         )
         foreach ($item in $legends) {
+            $legendText = [string]$item.Text
+            $legendWidth = 25 + [int]($Graphics.MeasureString($legendText, $smallFont).Width)
+            if ($legendX -gt 12 -and ($legendX + $legendWidth -gt $plotRight)) {
+                $legendX = 12
+                $legendY += 15
+            }
+            if ($legendY + 12 -gt $Bounds.Height) { break }
             $legendPen = [System.Drawing.Pen]::new($item.Color, 2)
             try { $Graphics.DrawLine($legendPen, [float]$legendX, [float]($legendY + 7), [float]($legendX + 14), [float]($legendY + 7)) }
             finally { $legendPen.Dispose() }
-            $legendText = [string]$item.Text
             $Graphics.DrawString($legendText, $smallFont, $smallBrush, [float]($legendX + 19), [float]$legendY)
-            $legendX += 25 + [int]($Graphics.MeasureString($legendText, $smallFont).Width)
-            if ($legendX -gt $plotRight - 80) { break }
+            $legendX += $legendWidth
         }
     }
     finally {
@@ -2751,9 +3162,11 @@ function Stop-InternetMonitor {
         try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
         $script:BackgroundJobs.Remove('InternetMonitor')
     }
-    $script:InternetText = "Internet real ↓: detenido"
+    $script:InternetText = "Internet ↓: detenido"
+    $script:InternetSampleValid = $false
     if ($wasMonitoring) { Write-Log "Monitor de Internet detenido." "INFO" }
     Update-SpeedUI
+    Update-GraphSummary
     Update-ControlState
 }
 
@@ -2766,11 +3179,12 @@ function Start-InternetMonitor {
     $payload = @{ IntervalSeconds = 10 }
     if (Start-BackgroundTask -Name 'InternetMonitor' -Mode 'InternetMonitor' -Payload $payload) {
         $script:InternetMonitoring = $true
-        $script:InternetText = "Internet real ↓: midiendo con Cloudflare/Cachefly..."
+        $script:InternetText = "Internet ↓: midiendo con Cloudflare/Cachefly..."
+        $script:InternetSampleValid = $false
         Write-Log "Monitor de Internet real iniciado (Cloudflare y Cachefly como alternativa)." "CYAN"
     }
     else {
-        $script:InternetText = "Internet real ↓: no disponible"
+        $script:InternetText = "Internet ↓: no disponible"
     }
     Update-SpeedUI
     Update-ControlState
@@ -2839,11 +3253,12 @@ function Start-BackgroundTask {
         $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
         $payloadArgument = "base64:" + [System.Convert]::ToBase64String($payloadBytes)
 
-        # FilePath + ArgumentList es la ruta nativa de PowerShell 5.1. No se
-        # serializa un scriptblock creado en runtime ni se interpola el JSON en
-        # código: el worker recibe dos argumentos de texto sin ambigüedad.
+        # Un único argumento combina Mode y Payload. Algunos builds de PowerShell
+        # 5.1 solo conservan el primer argumento de -FilePath; el parser inicial
+        # del script ya admite este formato y evita recibir Payload="{}".
+        $jobArgument = "$Mode|$payloadArgument"
         $job = Start-Job -Name $Name -FilePath $script:ScriptPath `
-            -ArgumentList @([string]$Mode, [string]$payloadArgument) -ErrorAction Stop
+            -ArgumentList @([string]$jobArgument) -ErrorAction Stop
         $script:BackgroundJobs[$Name] = $job
         return $true
     }
@@ -2899,6 +3314,30 @@ function Handle-BackgroundResult {
         return
     }
 
+    $resultData = Get-PayloadValue -Payload $Result -Name 'Data'
+    if ($resultData -is [string]) {
+        for ($dataPass = 0; $dataPass -lt 3 -and $resultData -is [string]; $dataPass++) {
+            $dataText = $resultData.Trim()
+            if (-not ($dataText.StartsWith('{') -or $dataText.StartsWith('[') -or $dataText.StartsWith('"'))) { break }
+            try { $resultData = ConvertFrom-Json -InputObject $dataText }
+            catch { break }
+        }
+    }
+    if ($resultKind -eq "Result" -and $null -ne $resultData -and $resultData -is [string]) {
+        Write-Log "La tarea '$resultKind' devolvió Data como texto JSON no válido." "WARN"
+        return
+    }
+    $resultSuccess = [bool](Get-PayloadValue -Payload $Result -Name 'Success')
+    $resultAction = [string](Get-PayloadValue -Payload $Result -Name 'Action')
+    $resultMessage = [string](Get-PayloadValue -Payload $Result -Name 'Message')
+    $resultLog = [bool](Get-PayloadValue -Payload $Result -Name 'Log')
+    $resultLevel = [string](Get-PayloadValue -Payload $Result -Name 'Level')
+    $resultState = [string](Get-PayloadValue -Payload $Result -Name 'State')
+
+    $connectivityPayload = $Result
+    if ($resultKind -eq "Result" -and $null -ne $resultData) { $connectivityPayload = $resultData }
+    Update-ConnectionFromPayload -Payload $connectivityPayload
+
     if ($resultKind -eq "Roam") {
         $roamSSID = [string](Get-PayloadValue -Payload $Result -Name 'SSID')
         $script:TargetSSID = $roamSSID
@@ -2914,8 +3353,14 @@ function Handle-BackgroundResult {
             }
         }
         $roamMessage = [string](Get-PayloadValue -Payload $Result -Name 'Message')
-        Write-Log -Message $roamMessage -Level "SUCCESS"
-        Update-StatusUI -MainText "$($script:IcoOk) RED CAMBIADA: $roamSSID" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "La vigilancia continúa con el nuevo perfil"
+        Write-Log -Message $roamMessage -Level "INFO"
+        $connectionStateText = Get-ConnectionStateText
+        if ($script:WifiAssociated -and $script:LinkHealthy -and $script:InternetReachable) {
+            Update-StatusUI -MainText "$($script:IcoOk) RED CAMBIADA; WI-FI + INTERNET: $roamSSID" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "$connectionStateText | La vigilancia continúa"
+        }
+        else {
+            Update-StatusUI -MainText "$($script:IcoX) RED CAMBIADA; REVISAR CONEXIÓN: $roamSSID" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "$connectionStateText | La vigilancia continúa"
+        }
         return
     }
 
@@ -2942,20 +3387,27 @@ function Handle-BackgroundResult {
         $internetKBps = [double](Get-PayloadValue -Payload $Result -Name 'KilobytesPerSecond')
         $internetSource = [string](Get-PayloadValue -Payload $Result -Name 'Source')
         if ([string]::IsNullOrWhiteSpace($internetSource)) { $internetSource = "Cloudflare/Cachefly" }
-        if ($internetKBps -le 0 -and $internetMbps -gt 0) { $internetKBps = ($internetMbps * 1000.0 / 8.0) / 1024.0 }
-        $validInternet = ($Result.Success -and $internetMbps -gt 0 -and $internetBytes -gt 0 -and $internetSeconds -gt 0 -and $internetKBps -gt 0)
+        if ($internetKBps -le 0 -and $internetBytes -gt 0 -and $internetSeconds -gt 0) {
+            $internetKBps = ($internetBytes / 1024.0) / $internetSeconds
+        }
+        elseif ($internetKBps -le 0 -and $internetMbps -gt 0) { $internetKBps = (Convert-MbpsToKBps -Mbps $internetMbps) }
+        $validInternet = ($resultSuccess -and $internetMbps -gt 0 -and $internetBytes -gt 0 -and $internetSeconds -gt 0 -and $internetKBps -gt 0)
         if ($validInternet) {
             $script:InternetKBps = $internetKBps
             $script:InternetSampleValid = $true
-            $script:InternetText = "Internet real ↓: $([math]::Round($internetKBps, 1)) KB/s ($internetMbps Mbps) | $internetSource"
+            $script:InternetText = "Internet ↓: $([math]::Round($internetKBps, 1)) KB/s ($internetMbps Mbps) | $internetSource"
+            $script:InternetReachable = $true
+            $script:InternetChecked = $true
+            $script:ConnectionChecked = $true
+            Update-ConnectionUI
         }
         else {
             $script:InternetSampleValid = $false
-            $script:InternetText = "Internet real ↓: error; reintentando con la fuente alternativa"
+            $script:InternetText = "Internet ↓: error; reintentando con la fuente alternativa"
         }
-        Add-GraphSample -InternetKBps $script:InternetKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $script:InternetSampleValid -HasVpn $script:VpnSampleValid
-        if ($Result.Log -and -not [string]::IsNullOrWhiteSpace($Result.Message)) {
-            Write-Log -Message $Result.Message -Level $Result.Level
+        Add-GraphSample -WiFiRxKBps $script:WiFiRxKBps -WiFiTxKBps $script:WiFiTxKBps -HasWiFi $script:WiFiSampleValid -InternetKBps $script:InternetKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $script:InternetSampleValid -HasVpn $script:VpnRateValid
+        if ($resultLog -and -not [string]::IsNullOrWhiteSpace($resultMessage)) {
+            Write-Log -Message $resultMessage -Level $resultLevel
         }
         Update-SpeedUI
         return
@@ -2965,12 +3417,29 @@ function Handle-BackgroundResult {
         if (-not $script:Monitoring) { return }
         $monitorSSID = [string](Get-PayloadValue -Payload $Result -Name 'SSID')
         $monitorProfile = [string](Get-PayloadValue -Payload $Result -Name 'ProfileName')
+        $monitorLinkMbps = [double](Get-PayloadValue -Payload $Result -Name 'LinkMbps')
+        $monitorRxMbps = [double](Get-PayloadValue -Payload $Result -Name 'RxMbps')
+        $monitorTxMbps = [double](Get-PayloadValue -Payload $Result -Name 'TxMbps')
+        $monitorSignal = [string](Get-PayloadValue -Payload $Result -Name 'Signal')
+        $monitorIPv4 = [string](Get-PayloadValue -Payload $Result -Name 'IPv4')
+        $monitorGateway = [string](Get-PayloadValue -Payload $Result -Name 'Gateway')
         if (-not [string]::IsNullOrWhiteSpace($monitorSSID)) { $script:TargetSSID = $monitorSSID }
         if (-not [string]::IsNullOrWhiteSpace($monitorProfile)) { $script:TargetProfile = $monitorProfile }
-        $script:LinkText = "Wi-Fi nominal: $([math]::Round([double]$Result.LinkMbps, 0)) Mbps"
-        $script:RxText = "Wi-Fi RX: $([math]::Round([double]$Result.RxMbps, 2)) Mbps"
-        $script:TxText = "Wi-Fi TX: $([math]::Round([double]$Result.TxMbps, 2)) Mbps"
+        $script:LinkText = "Wi-Fi: $([math]::Round($monitorLinkMbps, 0)) Mbps"
+        $wifiRxValue = Get-PayloadValue -Payload $Result -Name 'RxKBps'
+        $wifiTxValue = Get-PayloadValue -Payload $Result -Name 'TxKBps'
+        if ($null -eq $wifiRxValue) { $wifiRxValue = (Convert-MbpsToKBps -Mbps $monitorRxMbps) }
+        if ($null -eq $wifiTxValue) { $wifiTxValue = (Convert-MbpsToKBps -Mbps $monitorTxMbps) }
+        $script:WiFiRxKBps = [double]$wifiRxValue
+        $script:WiFiTxKBps = [double]$wifiTxValue
+        $wifiRateValidValue = Get-PayloadValue -Payload $Result -Name 'WifiRateValid'
+        $script:WiFiSampleValid = [bool]$wifiRateValidValue
+        $script:LinkHealthy = [bool](Get-PayloadValue -Payload $Result -Name 'LinkHealthy')
+        $script:RxText = if ($script:WiFiSampleValid) { "RX: $([math]::Round($script:WiFiRxKBps, 2)) KB/s" } else { "RX: --" }
+        $script:TxText = if ($script:WiFiSampleValid) { "TX: $([math]::Round($script:WiFiTxKBps, 2)) KB/s" } else { "TX: --" }
         $vpnUp = [bool](Get-PayloadValue -Payload $Result -Name 'VpnUp')
+        $vpnRateValidValue = Get-PayloadValue -Payload $Result -Name 'VpnRateValid'
+        $script:VpnRateValid = [bool]$vpnRateValidValue
         $script:VpnStatusText = [string](Get-PayloadValue -Payload $Result -Name 'Vpn')
         $script:VpnServer = [string](Get-PayloadValue -Payload $Result -Name 'VpnServer')
         $script:VpnLocalIP = [string](Get-PayloadValue -Payload $Result -Name 'VpnLocalIP')
@@ -2988,82 +3457,103 @@ function Handle-BackgroundResult {
             $script:VpnConnectedSince = [DateTime]::MinValue
             $script:VpnServer = ""; $script:VpnLocalIP = ""
         }
-        Add-GraphSample -InternetKBps $script:InternetKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $script:InternetSampleValid -HasVpn $vpnUp
+        Add-GraphSample -WiFiRxKBps $script:WiFiRxKBps -WiFiTxKBps $script:WiFiTxKBps -HasWiFi $script:WiFiSampleValid -InternetKBps $script:InternetKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $script:InternetSampleValid -HasVpn $script:VpnRateValid
         Update-SpeedUI
 
-        $mainColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
-        if ($vpnUp) { $mainText = "$($script:IcoDot) CONECTADO Y VPN ACTIVA: $($Result.SSID)" }
-        else { $mainText = "$($script:IcoDot) CONECTADO Y VIGILADO: $($Result.SSID)" }
-        if ($Result.State -eq "Connecting") {
-            $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
+        $monitorState = [string](Get-PayloadValue -Payload $Result -Name 'State')
+        $connectionStateText = Get-ConnectionStateText
+        $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
+        $mainText = "$($script:IcoDot) VIGILANDO: $monitorSSID"
+        if ($monitorState -eq "Connecting") {
             $mainText = "$($script:IcoDot) RECONECTANDO A: $($script:TargetSSID)"
         }
-        elseif ($Result.State -eq "Restarting") {
+        elseif ($monitorState -eq "Restarting") {
             $mainColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
             $mainText = "$($script:IcoDot) REINICIANDO Adaptador Wi-Fi"
         }
-        elseif ($Result.State -eq "Warning") {
-            $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
-            $mainText = "$($script:IcoDot) ENLACE NO ESTABLE"
+        elseif ($monitorState -eq "Warning" -or ($script:WifiAssociated -and -not $script:LinkHealthy)) {
+            $mainText = "$($script:IcoX) WI-FI ASOCIADO; ENLACE INESTABLE: $monitorSSID"
         }
-        $subText = "Señal: $($Result.Signal)% | IP: $($Result.IPv4) | GW: $($Result.Gateway) | VPN: $($script:VpnStatusText)"
+        elseif ($monitorState -eq "NoInternet" -or ($script:InternetChecked -and $script:WifiAssociated -and $script:LinkHealthy -and -not $script:InternetReachable)) {
+            $mainText = "$($script:IcoX) WI-FI ASOCIADO; SIN INTERNET: $monitorSSID"
+        }
+        elseif ($script:WifiAssociated -and $script:LinkHealthy -and -not $script:InternetChecked) {
+            $mainText = "$($script:IcoDot) WI-FI ASOCIADO; COMPROBANDO INTERNET: $monitorSSID"
+        }
+        elseif ($script:WifiAssociated -and $script:LinkHealthy -and $script:InternetReachable) {
+            $mainColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
+            $mainText = "$($script:IcoOk) WI-FI + INTERNET: $monitorSSID"
+        }
+        $subText = "Señal: $monitorSignal% | IP: $monitorIPv4 | GW: $monitorGateway | $connectionStateText | VPN: $($script:VpnStatusText)"
         if (-not [string]::IsNullOrWhiteSpace($script:VpnServer)) { $subText += " | Servidor: $($script:VpnServer)" }
         Update-StatusUI -MainText $mainText -MainColor $mainColor -SubText $subText
-        if ($Result.Log -and -not [string]::IsNullOrWhiteSpace($Result.Message)) { Write-Log -Message $Result.Message -Level $Result.Level }
+        if ($resultLog -and -not [string]::IsNullOrWhiteSpace($resultMessage)) { Write-Log -Message $resultMessage -Level $resultLevel }
         return
     }
 
     if ($resultKind -ne "Result") { return }
-    $action = [string]$Result.Action
+    $action = [string]$resultAction
 
     if ($action -eq "Auto") {
-        $data = $Result.Data
-        if ($null -ne $data -and $null -ne $data.Networks) {
+        $data = $resultData
+        $dataNetworks = Get-PayloadValue -Payload $data -Name 'Networks'
+        if ($null -ne $dataNetworks) {
             $preferredSSID = [string](Get-PayloadValue -Payload $data -Name 'SSID')
-            Set-NetworkListItems -Networks $data.Networks -PreferredSSID $preferredSSID
+            Set-NetworkListItems -Networks $dataNetworks -PreferredSSID $preferredSSID
         }
-        if (-not $Result.Success) {
+        if (-not $resultSuccess) {
             $script:AutoPendingStart = $false
             $script:AutoCompleted = $true
-            Update-StatusUI -MainText "$($script:IcoX) ERROR EN CONFIGURACIÓN AUTOMÁTICA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $Result.Message
-            Write-Log -Message $Result.Message -Level "ERROR"
+            Update-StatusUI -MainText "$($script:IcoX) ERROR EN CONFIGURACIÓN AUTOMÁTICA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $resultMessage
+            Write-Log -Message $resultMessage -Level "ERROR"
             Update-ControlState
             return
         }
 
-        $script:TargetSSID = [string]$data.SSID
-        $script:TargetProfile = [string]$data.ProfileName
-        $script:AdapterName = [string]$data.AdapterName
+        $script:TargetSSID = [string](Get-PayloadValue -Payload $data -Name 'SSID')
+        $script:TargetProfile = [string](Get-PayloadValue -Payload $data -Name 'ProfileName')
+        $script:AdapterName = [string](Get-PayloadValue -Payload $data -Name 'AdapterName')
         $script:AutoPendingStart = $true
         $script:AutoCompleted = $true
         $lockApplied = [bool](Get-PayloadValue -Payload $data -Name 'LockApplied')
-        $optimizationError = [string]$data.OptimizationError
-        if (-not $lockApplied) {
-            Update-StatusUI -MainText "$($script:IcoOk) CONECTADO; BLOQUEO PARCIAL: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "Revisa el bloqueo; la vigilancia e Internet se iniciarán"
+        $optimizationError = [string](Get-PayloadValue -Payload $data -Name 'OptimizationError')
+        $connectionStateText = Get-ConnectionStateText
+        $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
+        if (-not $script:WifiAssociated -or -not $script:LinkHealthy) {
+            $mainText = "$($script:IcoX) REVISAR ENLACE WI-FI: $($script:TargetSSID)"
         }
-        elseif (-not [string]::IsNullOrWhiteSpace($optimizationError)) {
-            Update-StatusUI -MainText "$($script:IcoOk) CONECTADO; OPTIMIZACIÓN PENDIENTE: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "La vigilancia e Internet se iniciarán; revisa la optimización"
+        elseif (-not $script:InternetChecked) {
+            $mainText = "$($script:IcoDot) WI-FI ASOCIADO; COMPROBANDO INTERNET: $($script:TargetSSID)"
+        }
+        elseif (-not $script:InternetReachable) {
+            $mainText = "$($script:IcoX) WI-FI ASOCIADO; SIN INTERNET: $($script:TargetSSID)"
         }
         else {
-            Update-StatusUI -MainText "$($script:IcoOk) CONECTADO Y OPTIMIZADO: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "Iniciando vigilancia y medición real de Internet"
+            $mainColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
+            $mainText = "$($script:IcoOk) WI-FI + INTERNET: $($script:TargetSSID)"
         }
-        $autoLogLevel = if (-not $lockApplied -or -not [string]::IsNullOrWhiteSpace($optimizationError)) { "WARN" } else { "SUCCESS" }
-        Write-Log -Message $Result.Message -Level $autoLogLevel
-        if ($null -ne $data.Optimization -and -not [string]::IsNullOrWhiteSpace([string]$data.Optimization.BackupPath)) {
-            $script:HasBackup = $true
-        }
+        if (-not $lockApplied) { $mainText += "; BLOQUEO PARCIAL" }
+        if (-not [string]::IsNullOrWhiteSpace($optimizationError)) { $mainText += "; OPTIMIZACIÓN PENDIENTE" }
+        $autoSubText = "$connectionStateText | $($resultMessage)"
+        if (-not $lockApplied) { $autoSubText += " | Revisa el bloqueo" }
+        Update-StatusUI -MainText $mainText -MainColor $mainColor -SubText $autoSubText
+        $autoLogLevel = if (-not $lockApplied -or -not [string]::IsNullOrWhiteSpace($optimizationError) -or -not $script:InternetReachable -or -not $script:LinkHealthy) { "WARN" } else { "SUCCESS" }
+        Write-Log -Message $resultMessage -Level $autoLogLevel
+        $optimizationData = Get-PayloadValue -Payload $data -Name 'Optimization'
+        $optimizationBackup = [string](Get-PayloadValue -Payload $optimizationData -Name 'BackupPath')
+        if (-not [string]::IsNullOrWhiteSpace($optimizationBackup)) { $script:HasBackup = $true }
         Update-ControlState
         return
     }
 
-    if (-not $Result.Success) {
+    if (-not $resultSuccess) {
         $resultLogLevel = if ($action -eq "DeepRepair") { "WARN" } else { "ERROR" }
-        Write-Log -Message $Result.Message -Level $resultLogLevel
+        Write-Log -Message $resultMessage -Level $resultLogLevel
         $credentialFlow = ($script:ResumeMonitoringAfterConnect -or $script:ResumeInternetAfterConnect)
         if ($action -eq "Connect" -and $credentialFlow) {
             Resume-WiFiAfterCredential -ConnectionSucceeded $false
         }
-        if ($action -eq "Connect" -and -not $credentialFlow -and ([string]$Result.Message -match 'No existe un perfil guardado')) {
+        if ($action -eq "Connect" -and -not $credentialFlow -and ([string]$resultMessage -match 'No existe un perfil guardado')) {
             $selected = $script:ListNetworks.SelectedItem
             if ($null -ne $selected) {
                 $script:PendingCredentialRequest = [pscustomobject]@{
@@ -3075,41 +3565,43 @@ function Handle-BackgroundResult {
             }
         }
         if ($action -eq "DeepRepair") {
-            Update-StatusUI -MainText "$($script:IcoGear) REPARACIÓN PARCIAL" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText $Result.Message
+            Update-StatusUI -MainText "$($script:IcoGear) REPARACIÓN PARCIAL" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText $resultMessage
         }
         elseif ($action -eq "Monitor") {
             $script:Monitoring = $false
-            Update-StatusUI -MainText "$($script:IcoX) ERROR EN VIGILANCIA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $Result.Message
+            Update-StatusUI -MainText "$($script:IcoX) ERROR EN VIGILANCIA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $resultMessage
         }
         elseif ($action -eq "InternetMonitor") {
             $script:InternetMonitoring = $false
-            $script:InternetText = "Internet real ↓: error"
+            $script:InternetText = "Internet ↓: error"
             Update-SpeedUI
         }
         elseif ($action -eq "Speed") {
             $script:SpeedTestText = "Prueba: error; inténtalo de nuevo"
-            $script:InternetText = "Internet real ↓: error"
+            $script:InternetText = "Internet ↓: error"
             Update-SpeedUI
         }
         else {
-            Update-StatusUI -MainText "$($script:IcoX) ERROR: $action" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $Result.Message
+            Update-StatusUI -MainText "$($script:IcoX) ERROR: $action" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $resultMessage
         }
         Update-ControlState
         return
     }
 
     if ($action -eq "Scan") {
-        $data = $Result.Data
-        $script:AdapterName = [string]$data.AdapterName
+        $data = $resultData
+        $script:AdapterName = [string](Get-PayloadValue -Payload $data -Name 'AdapterName')
         $script:AdapterGuid = [string](Get-PayloadValue -Payload $data -Name 'AdapterGuid')
-        $script:AdapterDescription = [string]$data.AdapterDescription
-        if (-not [string]::IsNullOrWhiteSpace($data.LinkSpeed)) {
-            $script:LinkText = "Wi-Fi nominal: $($data.LinkSpeed)"
+        $script:AdapterDescription = [string](Get-PayloadValue -Payload $data -Name 'AdapterDescription')
+        $dataLinkSpeed = [string](Get-PayloadValue -Payload $data -Name 'LinkSpeed')
+        if (-not [string]::IsNullOrWhiteSpace($dataLinkSpeed)) {
+            $script:LinkText = "Wi-Fi: $dataLinkSpeed"
             Update-SpeedUI
         }
-        $script:OSInfo = $data.OS
-        $script:HasBackup = [bool]$data.HasBackup
-        $networks = @($data.Networks | Where-Object { $null -ne $_ })
+        $script:OSInfo = Get-PayloadValue -Payload $data -Name 'OS'
+        $script:HasBackup = [bool](Get-PayloadValue -Payload $data -Name 'HasBackup')
+        $dataNetworks = Get-PayloadValue -Payload $data -Name 'Networks'
+        $networks = @($dataNetworks | Where-Object { $null -ne $_ })
         $networkCount = $networks.Count
         $previousItem = $script:ListNetworks.SelectedItem
         $previousSelection = if ($null -ne $previousItem) { [string]$previousItem.SSID } else { $null }
@@ -3141,74 +3633,121 @@ function Handle-BackgroundResult {
                 Update-StatusUI -MainText "$($script:IcoX) NO HAY ADAPTADOR WI-FI" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Conecta el adaptador MediaTek y refresca"
             }
             else {
-                Update-StatusUI -MainText "$($script:IcoDot) LISTO: $($script:AdapterDescription)" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Selecciona una red y pulsa Conectar y Bloquear"
+                $scanCurrent = Get-PayloadValue -Payload $data -Name 'Current'
+                $scanSSID = [string](Get-PayloadValue -Payload $scanCurrent -Name 'SSID')
+                $connectionStateText = Get-ConnectionStateText
+                if ($script:WifiAssociated -and $script:LinkHealthy -and $script:InternetReachable) {
+                    Update-StatusUI -MainText "$($script:IcoOk) WI-FI + INTERNET: $scanSSID" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "$connectionStateText | Selecciona otra red si lo deseas"
+                }
+                elseif ($script:WifiAssociated -and $script:LinkHealthy -and -not $script:InternetChecked) {
+                    Update-StatusUI -MainText "$($script:IcoDot) WI-FI ASOCIADO; COMPROBANDO INTERNET: $scanSSID" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "$connectionStateText | Selecciona una red si lo deseas"
+                }
+                elseif ($script:WifiAssociated) {
+                    Update-StatusUI -MainText "$($script:IcoX) REVISAR WI-FI: $scanSSID" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "$connectionStateText | Selecciona una red y pulsa Conectar y Bloquear"
+                }
+                else {
+                    Update-StatusUI -MainText "$($script:IcoDot) LISTO: $($script:AdapterDescription)" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Selecciona una red y pulsa Conectar y Bloquear"
+                }
             }
         }
     }
     elseif ($action -eq "Connect") {
-        $script:TargetProfile = [string]$Result.Data.ProfileName
-        $current = $Result.Data.Current
-        if ($null -ne $current -and -not [string]::IsNullOrWhiteSpace($current.SSID)) { $script:TargetSSID = [string]$current.SSID }
-        if ($null -ne $current -and -not [string]::IsNullOrWhiteSpace($current.Adapter)) { $script:AdapterName = [string]$current.Adapter }
-        $subText = "Señal: $($current.Signal)% | IP: $($current.IPv4) | GW: $($current.Gateway)"
-        $mainText = "$($script:IcoOk) CONECTADO Y BLOQUEADO: $($script:TargetSSID)"
-        if (-not $Result.Data.LockApplied) {
-            $mainText = "$($script:IcoOk) CONECTADO; BLOQUEO PARCIAL: $($script:TargetSSID)"
-            $subText += " | Bloqueo parcial; revisa el registro"
+        $data = $resultData
+        $script:TargetProfile = [string](Get-PayloadValue -Payload $data -Name 'ProfileName')
+        $current = Get-PayloadValue -Payload $data -Name 'Current'
+        $currentSSID = [string](Get-PayloadValue -Payload $current -Name 'SSID')
+        $currentAdapter = [string](Get-PayloadValue -Payload $current -Name 'Adapter')
+        if (-not [string]::IsNullOrWhiteSpace($currentSSID)) { $script:TargetSSID = $currentSSID }
+        if (-not [string]::IsNullOrWhiteSpace($currentAdapter)) { $script:AdapterName = $currentAdapter }
+        $lockApplied = [bool](Get-PayloadValue -Payload $data -Name 'LockApplied')
+        $connectionStateText = Get-ConnectionStateText
+        $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
+        if (-not $script:WifiAssociated -or -not $script:LinkHealthy) {
+            $mainText = "$($script:IcoX) REVISAR ENLACE WI-FI: $($script:TargetSSID)"
         }
-        if ([string]::IsNullOrWhiteSpace($script:TargetProfile)) { $subText += " | Sin perfil para vigilancia" }
-        Update-StatusUI -MainText $mainText -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText $subText
-        $logLevel = if ($Result.Data.LockApplied) { "SUCCESS" } else { "WARN" }
-        Write-Log -Message $Result.Message -Level $logLevel
-    }
-    elseif ($action -eq "Optimize") {
-        if (-not [string]::IsNullOrWhiteSpace($Result.Data.BackupPath)) { $script:HasBackup = $true }
-        if ($Result.Data.WarningCount -gt 0) {
-            Update-StatusUI -MainText "$($script:IcoGear) OPTIMIZACIÓN CON ADVERTENCIAS" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "Revisa el registro; la copia de seguridad está disponible"
-            Write-Log -Message $Result.Message -Level "WARN"
+        elseif (-not $script:InternetChecked) {
+            $mainText = "$($script:IcoDot) WI-FI ASOCIADO; COMPROBANDO INTERNET: $($script:TargetSSID)"
         }
-        elseif ($Result.Data.Changed) {
-            Update-StatusUI -MainText "$($script:IcoOk) OPTIMIZACIÓN EQUILIBRADA APLICADA" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "Copia de seguridad disponible para restaurar"
-            Write-Log -Message $Result.Message -Level "SUCCESS"
+        elseif (-not $script:InternetReachable) {
+            $mainText = "$($script:IcoX) WI-FI ASOCIADO; SIN INTERNET: $($script:TargetSSID)"
         }
         else {
-            Update-StatusUI -MainText "$($script:IcoOk) AJUSTES YA ESTABAN OPTIMIZADOS" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText $Result.Message
-            Write-Log -Message $Result.Message -Level "INFO"
+            $mainColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
+            $mainText = "$($script:IcoOk) WI-FI + INTERNET: $($script:TargetSSID)"
+        }
+        if (-not $lockApplied) { $mainText += "; BLOQUEO PARCIAL" }
+        $currentSignal = [string](Get-PayloadValue -Payload $current -Name 'Signal')
+        $currentIP = [string](Get-PayloadValue -Payload $current -Name 'IPv4')
+        $currentGateway = [string](Get-PayloadValue -Payload $current -Name 'Gateway')
+        $subText = "Señal: $currentSignal% | IP: $currentIP | GW: $currentGateway | $connectionStateText"
+        if (-not $lockApplied) { $subText += " | Bloqueo parcial; revisa el registro" }
+        if ([string]::IsNullOrWhiteSpace($script:TargetProfile)) { $subText += " | Sin perfil para vigilancia" }
+        Update-StatusUI -MainText $mainText -MainColor $mainColor -SubText $subText
+        $logLevel = if ($lockApplied -and $script:InternetReachable -and $script:LinkHealthy) { "SUCCESS" } else { "WARN" }
+        Write-Log -Message $resultMessage -Level $logLevel
+    }
+    elseif ($action -eq "Optimize") {
+        $optimizationBackup = [string](Get-PayloadValue -Payload $resultData -Name 'BackupPath')
+        $warningCount = [int](Get-PayloadValue -Payload $resultData -Name 'WarningCount')
+        $optimizationChanged = [bool](Get-PayloadValue -Payload $resultData -Name 'Changed')
+        if (-not [string]::IsNullOrWhiteSpace($optimizationBackup)) { $script:HasBackup = $true }
+        if ($warningCount -gt 0) {
+            Update-StatusUI -MainText "$($script:IcoGear) OPTIMIZACIÓN CON ADVERTENCIAS" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "Revisa el registro; la copia de seguridad está disponible"
+            Write-Log -Message $resultMessage -Level "WARN"
+        }
+        elseif ($optimizationChanged) {
+            Update-StatusUI -MainText "$($script:IcoOk) OPTIMIZACIÓN EQUILIBRADA APLICADA" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "Copia de seguridad disponible para restaurar"
+            Write-Log -Message $resultMessage -Level "SUCCESS"
+        }
+        else {
+            Update-StatusUI -MainText "$($script:IcoOk) AJUSTES YA ESTABAN OPTIMIZADOS" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText $resultMessage
+            Write-Log -Message $resultMessage -Level "INFO"
         }
     }
     elseif ($action -eq "Restore") {
-        Update-StatusUI -MainText "$($script:IcoOk) COPIA DE SEGURIDAD RESTAURADA" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText $Result.Message
-        Write-Log -Message $Result.Message -Level "SUCCESS"
+        Update-StatusUI -MainText "$($script:IcoOk) COPIA DE SEGURIDAD RESTAURADA" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText $resultMessage
+        Write-Log -Message $resultMessage -Level "SUCCESS"
     }
     elseif ($action -eq "DeepRepair") {
         Update-StatusUI -MainText "$($script:IcoBolt) REPARACIÓN EJECUTADA" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "Reinicia Windows para completar la reparación"
-        Write-Log -Message $Result.Message -Level "WARN"
+        Write-Log -Message $resultMessage -Level "WARN"
     }
     elseif ($action -eq "Disconnect") {
         $script:TargetProfile = $null
         $script:TargetSSID = $null
+        $script:WifiAssociated = $false
+        $script:LinkHealthy = $false
+        $script:InternetReachable = $false
+        $script:InternetChecked = $true
+        $script:ConnectionChecked = $true
+        $script:WiFiSampleValid = $false
+        $script:VpnRateValid = $false
+        Update-ConnectionUI
         Update-StatusUI -MainText "$($script:IcoX) DESCONECTADO Y LIBERADO" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Perfil en manual, autoSwitch=yes y aleatorización diaria"
-        Write-Log -Message $Result.Message -Level "WARN"
+        Write-Log -Message $resultMessage -Level "WARN"
     }
     elseif ($action -eq "Diagnostic") {
         if (-not $script:Monitoring) {
             Update-StatusUI -MainText "$($script:IcoInfo) DIAGNÓSTICO GENERADO" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Revisa el registro o guárdalo en un archivo"
         }
-        Write-Log -Message $Result.Message -Level "SUCCESS"
+        Write-Log -Message $resultMessage -Level "SUCCESS"
     }
     elseif ($action -eq "Speed") {
-        $speedMbps = [double](Get-PayloadValue -Payload $Result.Data -Name 'Mbps')
-        $speedBytes = [long](Get-PayloadValue -Payload $Result.Data -Name 'Bytes')
-        $speedSeconds = [double](Get-PayloadValue -Payload $Result.Data -Name 'Seconds')
-        $speedKBps = [double](Get-PayloadValue -Payload $Result.Data -Name 'KilobytesPerSecond')
-        $speedSource = [string](Get-PayloadValue -Payload $Result.Data -Name 'Source')
+        $speedMbps = [double](Get-PayloadValue -Payload $resultData -Name 'Mbps')
+        $speedBytes = [long](Get-PayloadValue -Payload $resultData -Name 'Bytes')
+        $speedSeconds = [double](Get-PayloadValue -Payload $resultData -Name 'Seconds')
+        $speedKBps = [double](Get-PayloadValue -Payload $resultData -Name 'KilobytesPerSecond')
+        $speedSource = [string](Get-PayloadValue -Payload $resultData -Name 'Source')
         if ([string]::IsNullOrWhiteSpace($speedSource)) { $speedSource = "Cloudflare/Cachefly" }
-        if ($speedKBps -le 0 -and $speedMbps -gt 0) { $speedKBps = ($speedMbps * 1000.0 / 8.0) / 1024.0 }
+        if ($speedKBps -le 0 -and $speedBytes -gt 0 -and $speedSeconds -gt 0) {
+            $speedKBps = ($speedBytes / 1024.0) / $speedSeconds
+        }
+        elseif ($speedKBps -le 0 -and $speedMbps -gt 0) { $speedKBps = (Convert-MbpsToKBps -Mbps $speedMbps) }
         if ($speedMbps -le 0 -or $speedBytes -le 0 -or $speedSeconds -le 0 -or $speedKBps -le 0) {
             $script:SpeedTestText = "Prueba: resultado no válido"
-            $script:InternetText = "Internet real ↓: resultado no válido"
+            $script:InternetText = "Internet ↓: resultado no válido"
             $script:InternetSampleValid = $false
-            Add-GraphSample -InternetKBps 0 -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $false -HasVpn $script:VpnSampleValid
+            Add-GraphSample -WiFiRxKBps $script:WiFiRxKBps -WiFiTxKBps $script:WiFiTxKBps -HasWiFi $script:WiFiSampleValid -InternetKBps 0 -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $false -HasVpn $script:VpnRateValid
             Update-SpeedUI
             Write-Log "La medición no contiene bytes, tiempo y velocidad válidos; se descarta." "ERROR"
         }
@@ -3216,15 +3755,19 @@ function Handle-BackgroundResult {
             $script:InternetKBps = $speedKBps
             $script:InternetSampleValid = $true
             $script:SpeedTestText = "Prueba: $speedMbps Mbps | $speedSource"
-            $script:InternetText = "Internet real ↓: $([math]::Round($speedKBps, 1)) KB/s ($speedMbps Mbps) | $speedSource"
-            Add-GraphSample -InternetKBps $speedKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $true -HasVpn $script:VpnSampleValid
+            $script:InternetText = "Internet ↓: $([math]::Round($speedKBps, 1)) KB/s ($speedMbps Mbps) | $speedSource"
+            $script:InternetReachable = $true
+            $script:InternetChecked = $true
+            $script:ConnectionChecked = $true
+            Update-ConnectionUI
+            Add-GraphSample -WiFiRxKBps $script:WiFiRxKBps -WiFiTxKBps $script:WiFiTxKBps -HasWiFi $script:WiFiSampleValid -InternetKBps $speedKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $true -HasVpn $script:VpnRateValid
             Update-SpeedUI
-            $speedUrl = [string](Get-PayloadValue -Payload $Result.Data -Name 'Url')
-            Write-Log -Message "$($Result.Message) Origen: $speedUrl" "SUCCESS"
+            $speedUrl = [string](Get-PayloadValue -Payload $resultData -Name 'Url')
+            Write-Log -Message "$($resultMessage) Origen: $speedUrl" "SUCCESS"
         }
     }
     else {
-        Write-Log -Message $Result.Message -Level "INFO"
+        Write-Log -Message $resultMessage -Level "INFO"
     }
     if ($action -eq "Connect" -and ($script:ResumeMonitoringAfterConnect -or $script:ResumeInternetAfterConnect)) {
         Resume-WiFiAfterCredential -ConnectionSucceeded $true
@@ -3251,15 +3794,17 @@ function Check-BackgroundJobs {
         if ($job.State -in @('Completed', 'Failed', 'Stopped', 'Disconnected')) {
             if ($name -eq 'InternetMonitor') {
                 $script:InternetMonitoring = $false
-                if ($job.State -eq 'Failed') { $script:InternetText = "Internet real ↓: error" }
-                else { $script:InternetText = "Internet real ↓: detenido" }
+                if ($job.State -eq 'Failed') { $script:InternetText = "Internet ↓: error" }
+                else { $script:InternetText = "Internet ↓: detenido" }
+                $script:InternetSampleValid = $false
                 Write-Log "El monitor de Internet terminó." "WARN"
                 Update-SpeedUI
+                Update-GraphSummary
             }
             if ($name -eq 'Speed' -and $job.State -in @('Failed', 'Stopped', 'Disconnected')) {
                 $stoppedByUser = $job.State -eq 'Stopped'
                 $script:SpeedTestText = if ($stoppedByUser) { "Prueba: cancelada" } else { "Prueba: error" }
-                $script:InternetText = if ($stoppedByUser) { "Internet real ↓: medición cancelada" } else { "Internet real ↓: error" }
+                $script:InternetText = if ($stoppedByUser) { "Internet ↓: medición cancelada" } else { "Internet ↓: error" }
                 $script:InternetSampleValid = $false
                 Write-Log "La tarea de velocidad terminó sin un resultado válido." "WARN"
                 Update-SpeedUI
@@ -3268,6 +3813,8 @@ function Check-BackgroundJobs {
             if ($name -eq 'Monitor' -and $script:Monitoring) {
                 $script:Monitoring = $false
                 $script:VpnSampleValid = $false
+                $script:VpnRateValid = $false
+                $script:WiFiSampleValid = $false
                 $script:VpnStatusText = "Vigilancia detenida"
                 $script:VpnDurationSeconds = 0.0
                 $script:VpnConnectedSince = [DateTime]::MinValue
@@ -3335,6 +3882,8 @@ function Stop-Monitoring {
     $script:Monitoring = $false
     $script:MonitorState = "Idle"
     $script:VpnSampleValid = $false
+    $script:VpnRateValid = $false
+    $script:WiFiSampleValid = $false
     $script:VpnStatusText = "Vigilancia detenida"
     $script:VpnDurationSeconds = 0.0
     $script:VpnConnectedSince = [DateTime]::MinValue
@@ -3409,7 +3958,27 @@ $accentBar.BackColor = [System.Drawing.Color]::FromArgb(6, 182, 212)
 $accentBar.Width = 5
 $accentBar.Dock = 'Left'
 $headerPanel.Controls.Add($accentBar)
-$lblTitle = New-UILabel -Text "WI-FI LOCK & VPN SHIELD v4.0" -Size 14 -Bold $true -Color ([System.Drawing.Color]::FromArgb(34, 211, 238))
+$headerStatus = New-Object System.Windows.Forms.Panel
+$headerStatus.Dock = 'Right'
+$headerStatus.Width = 280
+$headerStatus.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+$headerPanel.Controls.Add($headerStatus)
+$script:ConnectionIconPanel = New-Object System.Windows.Forms.Panel
+$script:ConnectionIconPanel.Size = New-Object System.Drawing.Size(42, 42)
+$script:ConnectionIconPanel.Location = New-Object System.Drawing.Point(8, 11)
+$script:ConnectionIconPanel.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+$script:ConnectionIconPanel.Add_Paint({
+    param($sender, $e)
+    Draw-ConnectionIcon -Graphics $e.Graphics -Bounds $sender.ClientRectangle -State $script:ConnectionState
+})
+$headerStatus.Controls.Add($script:ConnectionIconPanel)
+$script:ConnectionLabel = New-UILabel -Text "Comprobando Internet..." -Size 8 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$script:ConnectionLabel.AutoSize = $false
+$script:ConnectionLabel.Location = New-Object System.Drawing.Point(54, 20)
+$script:ConnectionLabel.Size = New-Object System.Drawing.Size(215, 24)
+$script:ConnectionLabel.TextAlign = 'MiddleLeft'
+$headerStatus.Controls.Add($script:ConnectionLabel)
+$lblTitle = New-UILabel -Text "WI-FI LOCK && VPN SHIELD v4.0" -Size 14 -Bold $true -Color ([System.Drawing.Color]::FromArgb(34, 211, 238))
 $lblTitle.Location = New-Object System.Drawing.Point(20, 10)
 $headerPanel.Controls.Add($lblTitle)
 $lblSub = New-UILabel -Text "Selección + conmutación Wi-Fi + optimización + VPN + tráfico en vivo" -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
@@ -3603,6 +4172,7 @@ $script:ChkAutoVPN.Font = New-Object System.Drawing.Font("Segoe UI", 8)
 $startStop.Controls.Add($script:ChkAutoVPN, 2, 0)
 Update-SpeedUI
 Update-GraphSummary
+Update-ConnectionUI
 
 $logBar = New-Object System.Windows.Forms.FlowLayoutPanel
 $logBar.Dock = 'Fill'
@@ -3666,7 +4236,7 @@ $script:ListNetworks.Add_DrawItem({
     if ($e.Index -lt 0) { return }
     $item = $sender.Items[$e.Index]
     $selected = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
-    $background = if ($selected) { [System.Drawing.Color]::FromArgb(14, 116, 144) } else { [System.Drawing.Color]::FromArgb(10, 14, 23) }
+    $background = if ($selected) { [System.Drawing.Color]::FromArgb(8, 47, 73) } else { [System.Drawing.Color]::FromArgb(10, 14, 23) }
     $brushBackground = New-Object System.Drawing.SolidBrush($background)
     $e.Graphics.FillRectangle($brushBackground, $e.Bounds)
     $brushBackground.Dispose()
@@ -3694,8 +4264,14 @@ $script:ListNetworks.Add_DrawItem({
         $fillBrush.Dispose()
     }
     $percentFont = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
-    $percentBrush = New-Object System.Drawing.SolidBrush($signalColor)
-    $e.Graphics.DrawString("$signal%", $percentFont, $percentBrush, ($barX + $barWidth + 8), ($e.Bounds.Y + 5))
+    $percentText = "$signal%"
+    $percentWidth = [int]$e.Graphics.MeasureString($percentText, $percentFont).Width
+    $percentX = $barX + $barWidth + 8
+    $percentBackground = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(10, 14, 23))
+    $e.Graphics.FillRectangle($percentBackground, [float]($percentX - 4), [float]($e.Bounds.Y + 3), [float]($percentWidth + 8), [float]22)
+    $percentBackground.Dispose()
+    $percentBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+    $e.Graphics.DrawString($percentText, $percentFont, $percentBrush, $percentX, ($e.Bounds.Y + 5))
     $percentFont.Dispose()
     $percentBrush.Dispose()
 })
@@ -3781,8 +4357,10 @@ $script:BtnSpeed.Add_Click({
     }
     if (-not (Test-CanStartAction)) { return }
     $script:SpeedTestText = "Prueba: descargando 4 MiB..."
-    $script:InternetText = "Internet real ↓: midiendo..."
+    $script:InternetText = "Internet ↓: midiendo..."
+    $script:InternetSampleValid = $false
     Update-SpeedUI
+    Update-GraphSummary
     if (Start-BackgroundTask -Name 'Speed' -Mode 'Speed' -Payload @{}) {
         Write-Log "Medición automática con Cloudflare iniciada en segundo plano." "CYAN"
     }
@@ -3796,7 +4374,7 @@ $script:BtnSpeedCancel.Add_Click({
             try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
             $script:BackgroundJobs.Remove('Speed')
             $script:SpeedTestText = "Prueba: cancelada"
-            $script:InternetText = "Internet real ↓: medición cancelada"
+            $script:InternetText = "Internet ↓: medición cancelada"
             $script:InternetSampleValid = $false
             Write-Log "Medición de velocidad cancelada." "WARN"
             Update-SpeedUI

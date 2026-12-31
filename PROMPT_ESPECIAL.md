@@ -54,8 +54,9 @@ Devuelve:
 
 Esta iteración usa el mismo criterio para este proyecto:
 
-- Transporte de workers con `Start-Job -FilePath` y argumentos explícitos, más
-  lectura defensiva de JSON deserializado.
+- Transporte de workers con `Start-Job -FilePath` y un único argumento
+  `Modo|base64:...`, más lectura defensiva de JSON deserializado y rechazo de
+  payloads escalares o arrays.
 - Parsing de perfiles Wi-Fi en español e inglés.
 - Conmutación automática entre redes con perfil guardado cuando el enlace falla
   o aparece otra red claramente mejor. Se aplican margen de señal y enfriamiento
@@ -63,22 +64,30 @@ Esta iteración usa el mismo criterio para este proyecto:
 - Solicitud visible de consentimiento y contraseña para redes sin perfil. El
   perfil se crea con `WlanSetProfile` en el almacén de Windows; no se guarda una
   copia XML ni se escribe la clave en logs o payloads.
-- Gráficos de tráfico con área, rejilla, valor actual y leyenda RX/TX, sin
-  pasar arreglos `Object[]` a GDI+.
+- Gráficos de tráfico con área, rejilla, valor actual y leyenda Wi-Fi RX/TX,
+  Internet y VPN RX/TX en KB/s, sin pasar arreglos `Object[]` a GDI+ ni pintar
+  ceros como si fueran deltas válidos.
+- Cabecera que distingue Wi-Fi asociado, enlace saludable e Internet confirmado
+  mediante respuestas HTTP reales; iconos de controles con marcas ASCII o GDI+.
 - Controles más compactos y panel de registro con tipografía reducida.
 
 ### Validación pendiente en Windows 11
 
 1. Ejecutar con PowerShell 5.1 y 7, como administrador, y comprobar que el log
-   muestra las claves `SSID`, `ProfileName` y `AdapterName` en el payload.
+   muestra las claves `SSID`, `ProfileName` y `AdapterName` en el payload, con
+   `transporteCodificado=True` y sin el antiguo objeto con solo `Length`.
 2. Con dos redes conocidas, simular pérdida de enlace y comprobar el cambio a la
-   alternativa; comprobar también el margen de señal y el enfriamiento.
+   alternativa; comprobar también el margen de señal, el enfriamiento y que una red
+   sin perfil todavía pueda solicitar consentimiento.
 3. Probar una red sin perfil: cancelar no debe crear perfil; autorizar debe
    guardar el perfil en Windows y permitir conectar sin registrar la clave.
-4. Comprobar que el gráfico se repinta sin `MethodException`, con valores y
-   unidades legibles, y que los botones no se amplían al redimensionar.
-5. Revisar VPN, medición de Internet y reparación profunda por separado; no se
-   deben dar por validados solo porque la sintaxis sea correcta.
+4. Comprobar que el gráfico se repinta sin `MethodException`, con Wi-Fi RX/TX,
+   Internet y VPN RX/TX separados, unidades legibles y `--` antes del primer delta;
+   que los botones no se amplían al redimensionar y que los iconos no dependen de
+   glifos de fuentes.
+5. Revisar VPN, medición de Internet y reparación profunda por separado; verificar
+   también que Wi-Fi asociado sin HTTP real no se presenta como Internet confirmado.
+   No dar estos puntos por validados solo porque la sintaxis sea correcta.
 
 ## Uso en una iteración posterior
 

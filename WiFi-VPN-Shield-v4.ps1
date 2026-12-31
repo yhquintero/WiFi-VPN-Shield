@@ -190,6 +190,33 @@ function Get-PayloadValue {
     return $null
 }
 
+function Get-ErrorDiagnosticText {
+    param([object]$ErrorRecord)
+
+    # No serializar TargetObject ni el payload: solo metadatos del error.
+    $message = [string](Get-PayloadValue -Payload $ErrorRecord -Name 'Message')
+    if ([string]::IsNullOrWhiteSpace($message)) {
+        $exception = Get-PayloadValue -Payload $ErrorRecord -Name 'Exception'
+        if ($exception -is [string]) { $message = $exception }
+        else { $message = [string](Get-PayloadValue -Payload $exception -Name 'Message') }
+    }
+    if ([string]::IsNullOrWhiteSpace($message)) {
+        try { $message = [string]$ErrorRecord } catch { }
+    }
+    $errorId = [string](Get-PayloadValue -Payload $ErrorRecord -Name 'FullyQualifiedErrorId')
+    $invocation = Get-PayloadValue -Payload $ErrorRecord -Name 'InvocationInfo'
+    $position = [string](Get-PayloadValue -Payload $invocation -Name 'PositionMessage')
+    $errorType = ""
+    try { $errorType = $ErrorRecord.GetType().FullName } catch { }
+
+    $parts = @()
+    if (-not [string]::IsNullOrWhiteSpace($message)) { $parts += $message }
+    if (-not [string]::IsNullOrWhiteSpace($errorId)) { $parts += "ErrorId=$errorId" }
+    if (-not [string]::IsNullOrWhiteSpace($position)) { $parts += "Origen=$($position -replace '[\r\n]+', ' ')" }
+    if ($parts.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($errorType)) { $parts += "Tipo=$errorType" }
+    return ($parts -join ' | ')
+}
+
 function Repair-NetshText {
     param([string]$Text)
 
@@ -211,7 +238,9 @@ function Repair-NetshText {
 }
 
 function Get-WiFiAdapter {
-    $adapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
+    # Seleccionamos explícitamente ByName y filtramos después; así no dependemos
+    # de -Physical ni de la resolución implícita del parameter set.
+    $adapters = @(Get-NetAdapter -Name '*' -ErrorAction SilentlyContinue | Where-Object {
         $_.MediaType -eq "802.11" -or $_.InterfaceDescription -match "Wireless|Wi-Fi|WLAN|MT7921|MediaTek"
     })
     if ($adapters.Count -eq 0) { return $null }
@@ -300,7 +329,7 @@ function Get-CurrentWiFiInfo {
     $info.Connected = ($info.State -match '^(?:conectado|conectada|connected)\b') -and (-not [string]::IsNullOrWhiteSpace($info.SSID))
 
     $wifiAdapter = $null
-    try { $wifiAdapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue } catch { }
+    try { $wifiAdapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
 
     try {
         # Get-NetIPConfiguration no admite -AddressFamily ni -InterfaceDescription
@@ -2230,22 +2259,56 @@ if ($Mode -ne "UI") {
                 Write-WorkerResult -Action "Auto" -Success $result.Success -Message $result.Message -Data $result
             }
             "Scan" {
-                $adapter = Get-WiFiAdapter
+                Write-WorkerLog "Scan: obteniendo adaptador Wi-Fi." "INFO"
+                $adapter = $null
+                try { $adapter = Get-WiFiAdapter }
+                catch { Write-WorkerLog "Scan: no se pudo obtener el adaptador: $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
+                $adapterName = ""
+                if ($null -ne $adapter) {
+                    try { $adapterName = [string]$adapter.Name }
+                    catch { Write-WorkerLog "Scan: no se pudo leer el nombre del adaptador: $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
+                }
                 $networks = @()
                 try { $networks = @(Get-AvailableWiFiNetworks) }
-                catch { Write-WorkerLog "No se pudo enumerar redes: $($_.Exception.Message)" "WARN" }
-                $backupPath = Join-Path (Get-BackupDirectory) 'latest.json'
-                $data = [pscustomobject]@{
-                    AdapterName = if ($null -ne $adapter) { [string]$adapter.Name } else { "" }
-                    AdapterGuid = if ($null -ne $adapter) { [string](Get-PayloadValue -Payload $adapter -Name 'InterfaceGuid') } else { "" }
-                    AdapterDescription = if ($null -ne $adapter) { [string]$adapter.InterfaceDescription } else { "" }
-                    LinkSpeed = if ($null -ne $adapter) { [string]$adapter.LinkSpeed } else { "" }
-                    Networks = $networks
-                    Current = Get-CurrentWiFiInfo -AdapterName $(if ($null -ne $adapter) { [string]$adapter.Name } else { "" })
-                    OS = Get-OSInfo
-                    HasBackup = Test-Path -Path $backupPath
+                catch { Write-WorkerLog "No se pudo enumerar redes: $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
+                Write-WorkerLog "Scan: redes enumeradas=$($networks.Count); adaptador='$adapterName'." "INFO"
+                $backupPath = ""
+                try { $backupPath = Join-Path (Get-BackupDirectory) 'latest.json' }
+                catch { Write-WorkerLog "Scan: no se pudo resolver la copia de seguridad: $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
+                $currentInfo = $null
+                try { $currentInfo = Get-CurrentWiFiInfo -AdapterName $adapterName }
+                catch { Write-WorkerLog "Scan: no se pudo leer el estado actual: $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
+                $osInfo = $null
+                try { $osInfo = Get-OSInfo }
+                catch { Write-WorkerLog "Scan: no se pudo leer la información del SO: $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
+                $adapterGuid = ""
+                $adapterDescription = ""
+                $linkSpeed = ""
+                if ($null -ne $adapter) {
+                    try { $adapterGuid = [string](Get-PayloadValue -Payload $adapter -Name 'InterfaceGuid') } catch { }
+                    try { $adapterDescription = [string]$adapter.InterfaceDescription } catch { }
+                    try { $linkSpeed = [string]$adapter.LinkSpeed } catch { }
                 }
-                $connectivity = Test-InternetConnectivity
+                $hasBackup = $false
+                if (-not [string]::IsNullOrWhiteSpace($backupPath)) {
+                    try { $hasBackup = Test-Path -Path $backupPath } catch { }
+                }
+                $data = [pscustomobject]@{
+                    AdapterName = $adapterName
+                    AdapterGuid = $adapterGuid
+                    AdapterDescription = $adapterDescription
+                    LinkSpeed = $linkSpeed
+                    Networks = $networks
+                    Current = $currentInfo
+                    OS = $osInfo
+                    HasBackup = $hasBackup
+                }
+                $connectivity = $null
+                try { $connectivity = Test-InternetConnectivity }
+                catch { Write-WorkerLog "Scan: no se pudo comprobar Internet: $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
+                if ($null -eq $connectivity) {
+                    $connectivity = [pscustomobject]@{ Online = $false; Source = ""; Message = "No se pudo comprobar acceso a Internet" }
+                }
                 $data | Add-Member -NotePropertyName InternetOnline -Value ([bool]$connectivity.Online) -Force
                 $data | Add-Member -NotePropertyName InternetSource -Value ([string]$connectivity.Source) -Force
                 $data | Add-Member -NotePropertyName InternetMessage -Value ([string]$connectivity.Message) -Force
@@ -2327,8 +2390,10 @@ if ($Mode -ne "UI") {
         }
     }
     catch {
+        $workerErrorText = Get-ErrorDiagnosticText -ErrorRecord $_
+        Write-WorkerLog "Error del worker: $workerErrorText" "ERROR"
         Flush-WorkerEvents
-        Write-WorkerResult -Action $Mode -Success $false -Message $_.Exception.Message -Data $null
+        Write-WorkerResult -Action $Mode -Success $false -Message $workerErrorText -Data $null
     }
     if ($FromJobWrapper) { return }
     exit 0
@@ -3348,9 +3413,14 @@ function Start-BackgroundTask {
                 & $workerScriptPath -Mode $workerMode -Payload $workerPayload -FromJobWrapper
             }
             catch {
+                $wrapperMessage = [string]$_.Exception.Message
+                $wrapperErrorId = [string]$_.FullyQualifiedErrorId
+                $wrapperPosition = [string]$_.InvocationInfo.PositionMessage
+                if (-not [string]::IsNullOrWhiteSpace($wrapperErrorId)) { $wrapperMessage += " [ErrorId=$wrapperErrorId]" }
+                if (-not [string]::IsNullOrWhiteSpace($wrapperPosition)) { $wrapperMessage += " [Origen=$($wrapperPosition -replace '[\r\n]+', ' ')]" }
                 $wrapperError = [pscustomobject]@{
                     Kind = "Result"; Action = [string]$workerMode; Success = $false
-                    Message = "No se pudo iniciar el worker: $($_.Exception.Message)"; Data = $null
+                    Message = "No se pudo iniciar el worker: $wrapperMessage"; Data = $null
                 }
                 ConvertTo-Json -InputObject $wrapperError -Depth 4 -Compress
             }
@@ -3407,6 +3477,12 @@ function Handle-BackgroundResult {
     $resultKind = [string](Get-PayloadValue -Payload $Result -Name 'Kind')
     if ([string]::IsNullOrWhiteSpace($resultKind)) {
         $outputType = if ($null -eq $Result) { "null" } else { $Result.GetType().FullName }
+        $outputErrorId = [string](Get-PayloadValue -Payload $Result -Name 'FullyQualifiedErrorId')
+        if ($outputType -match 'ErrorRecord|RemoteException' -or -not [string]::IsNullOrWhiteSpace($outputErrorId)) {
+            $outputErrorText = Get-ErrorDiagnosticText -ErrorRecord $Result
+            Write-Log "Error de la tarea: $outputErrorText" "ERROR"
+            return
+        }
         $outputProperties = @()
         try { $outputProperties = @($Result.PSObject.Properties | ForEach-Object { $_.Name }) }
         catch { }
@@ -3891,15 +3967,31 @@ function Check-BackgroundJobs {
             continue
         }
         try {
-            $results = @($job | Receive-Job -ErrorAction SilentlyContinue)
+            $receiveErrors = @()
+            $results = @($job | Receive-Job -ErrorAction Continue -ErrorVariable receiveErrors)
+            foreach ($receiveError in @($receiveErrors)) {
+                if ($null -ne $receiveError) {
+                    Write-Log "Error al leer la tarea '$name': $(Get-ErrorDiagnosticText -ErrorRecord $receiveError)" "WARN"
+                }
+            }
             foreach ($result in $results) {
                 if ($null -ne $result) { Handle-BackgroundResult -Result $result }
             }
         }
-        catch { Write-Log "Error al leer la tarea '$name': $($_.Exception.Message)" "WARN" }
+        catch { Write-Log "Error al leer la tarea '$name': $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
 
         if ($job.State -in @('Completed', 'Failed', 'Stopped', 'Disconnected')) {
             $terminalState = $job.State
+            if ($name -eq 'Scan') {
+                Write-Log "Tarea Scan finalizada: estado=$terminalState; Id=$($job.Id); instancia=$($job.InstanceId)." "INFO"
+            }
+            if ($terminalState -eq 'Failed') {
+                $jobReason = $null
+                try { $jobReason = $job.JobStateInfo.Reason } catch { }
+                if ($null -ne $jobReason) {
+                    Write-Log "Causa del fallo de la tarea '$name': $(Get-ErrorDiagnosticText -ErrorRecord $jobReason)" "ERROR"
+                }
+            }
             if ($name -eq 'InternetMonitor') {
                 $script:InternetMonitoring = $false
                 if ($terminalState -eq 'Failed') { $script:InternetText = "Internet ↓: error" }

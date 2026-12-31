@@ -28,7 +28,8 @@
 param(
     [string]$Mode = "UI",
     [string]$Payload = "{}",
-    [switch]$FromJobWrapper
+    [switch]$FromJobWrapper,
+    [switch]$ElevationAttempted
 )
 
 # Parser de compatibilidad para paquetes v1 y Mode|base64:... . Los trabajos
@@ -81,12 +82,72 @@ if ($PSVersionTable.PSVersion.Major -lt 5) {
 
 $isAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdministrator) {
-    if ($Mode -eq "UI") {
+    if ($Mode -eq "UI" -and -not $FromJobWrapper) {
         Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show("Este script debe ejecutarse como Administrador.", "Permisos insuficientes", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        if ($ElevationAttempted) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "La copia elevada no pudo obtener permisos de administrador. Cierra esta ventana y abre el script desde un acceso o terminal como Administrador.",
+                "Elevación no disponible",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error)
+            exit 1
+        }
+
+        # La elevación siempre requiere confirmación del usuario mediante UAC.
+        # No cambia la directiva global ni amplía permisos más allá de esa elevación.
+        $elevationAnswer = [System.Windows.Forms.MessageBox]::Show(
+            "Wi-Fi Lock & VPN Shield necesita permisos de administrador para gestionar Wi-Fi, VPN y redes. ¿Deseas reiniciarla como administrador? Windows mostrará una solicitud UAC.",
+            "Permisos necesarios",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
+        $elevationError = $null
+        if ($elevationAnswer -eq [System.Windows.Forms.DialogResult]::Yes) {
+            try {
+                $scriptPathForElevation = [string]$PSCommandPath
+                if ([string]::IsNullOrWhiteSpace($scriptPathForElevation)) {
+                    $scriptPathForElevation = [string]$MyInvocation.MyCommand.Path
+                }
+                if ([string]::IsNullOrWhiteSpace($scriptPathForElevation)) {
+                    throw "No se pudo determinar la ruta del script."
+                }
+
+                $powerShellFileName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+                $powerShellPath = Join-Path -Path $PSHOME -ChildPath $powerShellFileName
+                $elevationArguments = @('-NoProfile')
+
+                # Conserva la directiva efectiva de esta sesión solo para el proceso
+                # elevado. Si se abrió con Bypass, el hijo también lo necesita.
+                $currentExecutionPolicy = $null
+                try { $currentExecutionPolicy = Get-ExecutionPolicy -ErrorAction Stop } catch { }
+                if (-not [string]::IsNullOrWhiteSpace($currentExecutionPolicy) -and
+                    $currentExecutionPolicy -ne 'Undefined') {
+                    $elevationArguments += @('-ExecutionPolicy', [string]$currentExecutionPolicy)
+                }
+                $elevationArguments += @('-File', ('"' + $scriptPathForElevation + '"'), '-ElevationAttempted')
+                $elevationParameters = @{
+                    FilePath = $powerShellPath
+                    ArgumentList = $elevationArguments
+                    Verb = 'RunAs'
+                    WorkingDirectory = [System.IO.Path]::GetDirectoryName($scriptPathForElevation)
+                    ErrorAction = 'Stop'
+                }
+                $null = Start-Process @elevationParameters
+                exit 0
+            }
+            catch { $elevationError = [string]$_.Exception.Message }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($elevationError)) {
+            $elevationError = "Se canceló la elevación o el usuario eligió no continuar."
+        }
+        [System.Windows.Forms.MessageBox]::Show(
+            "No se pudo abrir la aplicación con permisos de administrador. $elevationError",
+            "Elevación cancelada o fallida",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
     }
     else {
-        Write-Error "Se requieren permisos de Administrador."
+        Write-Error "Se requieren permisos de Administrador para este worker. Abre primero la interfaz como Administrador."
     }
     exit 1
 }

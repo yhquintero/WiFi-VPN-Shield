@@ -2,12 +2,18 @@
 
 ## Wi-Fi Lock & VPN Shield v4
 
-Ejecuta el script como administrador desde Windows PowerShell 5.1 o PowerShell 7:
+Ejecuta el script desde Windows PowerShell 5.1 o PowerShell 7. Si abres la interfaz sin
+permisos de administrador, el programa solicita confirmación para relanzarla mediante UAC;
+no cambia la directiva de ejecución global ni amplía permisos más allá de esa elevación:
 
 ```powershell
 cd 'D:\Proyectos\Github\WiFi-VPN-Shield'
 .\WiFi-VPN-Shield-v4.ps1
 ```
+
+Si ya abriste con `powershell.exe -ExecutionPolicy Bypass -File`, la copia elevada conserva
+ese modo solamente para su proceso. La elevación siempre requiere confirmación en la solicitud
+UAC; los workers no se relanzan automáticamente y no se modifican los permisos globales del sistema.
 
 Al abrir la ventana se inicia automáticamente el siguiente proceso:
 
@@ -155,6 +161,10 @@ Ejecuta las siguientes comprobaciones:
 7. Redimensiona la ventana y comprueba que el gráfico no emite `MethodException`, que
    Wi-Fi RX/TX, Internet y VPN RX/TX aparecen por separado y que los botones permanecen
    compactos. La primera muestra debe mostrar `--` hasta disponer de un delta válido.
+8. Prueba la elevación automática abriendo la interfaz sin administrador con
+   `powershell.exe -ExecutionPolicy Bypass -File .\WiFi-VPN-Shield-v4.ps1`; confirma la
+   solicitud UAC y comprueba que se abre una sola instancia, que la directiva global no
+   cambia y que no hay un bucle de elevación. Repite con `pwsh.exe` en PowerShell 7.
 
 Para considerar resueltos estos fallos se requiere el recorrido completo `Scan → Auto →
 Connect`, el inicio de los monitores y dos muestras consecutivas con RX/TX medidos. La

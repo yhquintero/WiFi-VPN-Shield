@@ -15,7 +15,7 @@
     La medición manual descarga aproximadamente 4 MiB y calcula Mbps. El monitor Internet
     repite muestras de descarga y se muestra por separado del Wi-Fi nominal y de RX/TX.
     Fast.com se ofrece primero como prueba oficial en el navegador; como no tiene una API
-    pública estable para PowerShell, la medición automática usa Cloudflare y Cachefly.
+    pública estable para PowerShell, la medición automática usa Cloudflare, OVH y Cachefly.
     Los gráficos muestran Wi-Fi RX/TX, descarga real de Internet y contadores del adaptador
     VPN activo. La cabecera distingue asociación Wi-Fi, enlace saludable e Internet por HTTP.
     La vigilancia puede cambiar entre perfiles Wi-Fi conocidos con margen de señal; las
@@ -27,13 +27,14 @@
 
 param(
     [string]$Mode = "UI",
-    [string]$Payload = "{}"
+    [string]$Payload = "{}",
+    [switch]$FromJobWrapper
 )
 
-# El paquete externo v1 codifica Mode y Payload en Base64 para no incluir
-# metacaracteres como | en la línea de comandos de Windows PowerShell 5.1.
-# Se conservan el formato anterior Mode|base64:... y los parámetros normales.
+# Parser de compatibilidad para paquetes v1 y Mode|base64:... . Los trabajos
+# actuales usan un wrapper estático; estos formatos se admiten para workers directos.
 $script:WorkerTransport = "parameters"
+if ($FromJobWrapper) { $script:WorkerTransport = "wrapper" }
 $workerModes = @('Auto', 'Scan', 'Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Monitor', 'InternetMonitor')
 $workerArgument = [string]$Mode
 if ($Mode -eq 'UI' -and @($args).Count -gt 0) { $workerArgument = [string]$args[0] }
@@ -1505,10 +1506,11 @@ function Invoke-SpeedTest {
     if ($MaxBytes -lt $Bytes) { $MaxBytes = $Bytes }
     if ($null -eq $Urls -or $Urls.Count -eq 0) {
         # Fast.com no publica una API de medición estable para PowerShell; su
-        # prueba oficial se abre desde la UI. Cloudflare es la alternativa
-        # automática y Cachefly es el fallback posterior.
+        # prueba oficial se abre desde la UI. Se prueban fuentes alternativas
+        # en orden y solo se acepta una descarga completa y válida.
         $Urls = @(
             "https://speed.cloudflare.com/__down?bytes=$Bytes",
+            'https://proof.ovh.net/files/10Mb.dat',
             'https://cachefly.cachefly.net/10mb.test'
         )
     }
@@ -1536,7 +1538,7 @@ function Invoke-SpeedTest {
                 $watch = [System.Diagnostics.Stopwatch]::StartNew()
                 $response = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
                 if (-not $response.IsSuccessStatusCode) {
-                    $lastError = "$url -> $($response.StatusCode)"
+                    $lastError = if ([string]::IsNullOrWhiteSpace($lastError)) { "$url -> $($response.StatusCode)" } else { "$lastError | $url -> $($response.StatusCode)" }
                     continue
                 }
                 if ($null -eq $response.Content) { throw "La respuesta HTTP no contiene cuerpo." }
@@ -1597,6 +1599,7 @@ function Invoke-SpeedTest {
                 if ($roundedMbps -le 0) { throw "Velocidad calculada no válida ($roundedMbps Mbps)." }
                 $sourceName = if ($url -like '*fast.com*') { 'Fast.com' }
                     elseif ($url -like '*cloudflare*') { 'Cloudflare' }
+                    elseif ($url -like '*proof.ovh.net*') { 'OVH' }
                     elseif ($url -like '*cachefly*') { 'Cachefly' }
                     else { $url }
                 if (-not $Quiet) {
@@ -1610,7 +1613,7 @@ function Invoke-SpeedTest {
                 }
             }
             catch {
-                $lastError = "$url -> $($_.Exception.Message)"
+                $lastError = if ([string]::IsNullOrWhiteSpace($lastError)) { "$url -> $($_.Exception.Message)" } else { "$lastError | $url -> $($_.Exception.Message)" }
             }
             finally {
                 if ($null -ne $stream) { $stream.Dispose() }
@@ -1630,7 +1633,7 @@ function Start-InternetMonitorWorker {
     if ($IntervalSeconds -lt 5) { $IntervalSeconds = 5 }
     $sampleBytes = 1048576
     $sampleUrl = "https://speed.cloudflare.com/__down?bytes=$sampleBytes"
-    $sampleUrls = @($sampleUrl, 'https://cachefly.cachefly.net/10mb.test')
+    $sampleUrls = @($sampleUrl, 'https://proof.ovh.net/files/10Mb.dat', 'https://cachefly.cachefly.net/10mb.test')
     $lastErrorLog = [DateTime]::MinValue
     Write-WorkerLog "Monitor de Internet iniciado: descarga estimada cada $IntervalSeconds segundos." "CYAN"
 
@@ -1659,7 +1662,7 @@ function Start-InternetMonitorWorker {
             Queue-WorkerEvent -Event ([pscustomobject]@{
                 Kind = "Internet"; Action = "InternetMonitor"; Success = $false
                 Mbps = 0.0; Bytes = 0; Seconds = 0.0; KilobytesPerSecond = 0.0
-                Source = "Cloudflare/Cachefly"; Url = ($sampleUrls -join ', ')
+                Source = "Cloudflare/OVH/Cachefly"; Url = ($sampleUrls -join ', ')
                 Log = $logError; Level = "WARN"; Message = $message
             })
         }
@@ -2121,8 +2124,11 @@ if ($Mode -ne "UI") {
     Import-Module NetTCPIP -ErrorAction SilentlyContinue
     Import-Module PnpDevice -ErrorAction SilentlyContinue
     try {
+        $payloadInputText = [string]$Payload
+        $payloadInputType = if ($null -eq $Payload) { "null" } else { $Payload.GetType().FullName }
+        Write-WorkerLog "Worker recibe Mode=$Mode; transporte=$($script:WorkerTransport); tipoEntrada=$payloadInputType; longitudEntrada=$($payloadInputText.Length)" "INFO"
         if ([string]::IsNullOrWhiteSpace($Payload)) { throw "El payload del worker está vacío." }
-        $payloadJson = [string]$Payload
+        $payloadJson = $payloadInputText
         if ($payloadJson.StartsWith("base64:")) {
             $payloadJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payloadJson.Substring(7)))
         }
@@ -2144,7 +2150,7 @@ if ($Mode -ne "UI") {
         }
         if ($null -eq $payload) { throw "El payload del worker es JSON null; se espera un objeto." }
         if ($payload -is [string] -or $payload -is [System.Array] -or $payload -is [System.ValueType]) {
-            throw "El payload del worker no es un objeto JSON válido."
+            throw "El payload del worker no es un objeto JSON válido. TipoEntrada=$payloadInputType; LongitudEntrada=$($payloadInputText.Length); JSONLongitud=$($payloadJson.Length)"
         }
         if ($Mode -in @('Connect', 'Monitor', 'Auto', 'Disconnect', 'Scan', 'Speed', 'InternetMonitor')) {
             $payloadSSID = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
@@ -2279,6 +2285,7 @@ if ($Mode -ne "UI") {
         Flush-WorkerEvents
         Write-WorkerResult -Action $Mode -Success $false -Message $_.Exception.Message -Data $null
     }
+    if ($FromJobWrapper) { return }
     exit 0
 }
 
@@ -3201,9 +3208,9 @@ function Start-InternetMonitor {
     $payload = @{ IntervalSeconds = 10 }
     if (Start-BackgroundTask -Name 'InternetMonitor' -Mode 'InternetMonitor' -Payload $payload) {
         $script:InternetMonitoring = $true
-        $script:InternetText = "Internet ↓: midiendo con Cloudflare/Cachefly..."
+        $script:InternetText = "Internet ↓: midiendo fuentes alternativas..."
         $script:InternetSampleValid = $false
-        Write-Log "Monitor de Internet real iniciado (Cloudflare y Cachefly como alternativa)." "CYAN"
+        Write-Log "Monitor de Internet real iniciado (Cloudflare, OVH y Cachefly como alternativas)." "CYAN"
     }
     else {
         $script:InternetText = "Internet ↓: no disponible"
@@ -3271,18 +3278,29 @@ function Start-BackgroundTask {
     }
 
     try {
-        $json = ConvertTo-Json -InputObject $Payload -Depth 4 -Compress
+        $json = if ($Payload.Count -eq 0) { '{}' } else { ConvertTo-Json -InputObject $Payload -Depth 4 -Compress }
+        $json = [string]$json
+        $jsonShape = if ([string]::IsNullOrEmpty($json)) { 'empty' } else { $json.Substring(0, 1) }
+        Write-Log "Tarea '$Name': Mode=$Mode; jsonLongitud=$($json.Length); jsonForma=$jsonShape" "INFO"
         $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
         $payloadArgument = "base64:" + [System.Convert]::ToBase64String($payloadBytes)
 
-        # El paquete v1 codifica también el separador: la cadena externa solo
-        # contiene Base64 y no tiene '|', comillas ni espacios para la shell.
-        # El worker conserva compatibilidad con el paquete Mode|base64:... anterior.
-        $transportText = "$Mode|$payloadArgument"
-        $transportBytes = [System.Text.Encoding]::UTF8.GetBytes($transportText)
-        $jobArgument = "v1:" + [System.Convert]::ToBase64String($transportBytes)
-        $job = Start-Job -Name $Name -FilePath $script:ScriptPath `
-            -ArgumentList @([string]$jobArgument) -ErrorAction Stop
+        # El wrapper estático recibe datos serializados con $using:, no una
+        # línea de comandos nativa. Así Mode y payload no dependen de -FilePath
+        # ni de la serialización de ArgumentList en Windows PowerShell 5.1.
+        $jobScriptPath = $script:ScriptPath
+        $jobMode = [string]$Mode
+        $jobPayload = [string]$payloadArgument
+        $job = Start-Job -Name $Name -ScriptBlock {
+            $workerScriptPath = $using:jobScriptPath
+            $workerMode = $using:jobMode
+            $workerPayload = $using:jobPayload
+            if ([string]::IsNullOrWhiteSpace($workerMode) -or $workerMode -eq 'UI') {
+                throw "El modo del worker no es válido."
+            }
+            $workerOutput = @(& $workerScriptPath -Mode $workerMode -Payload $workerPayload -FromJobWrapper)
+            foreach ($outputItem in $workerOutput) { $outputItem }
+        } -ErrorAction Stop
         $script:BackgroundJobs[$Name] = $job
         return $true
     }
@@ -3410,7 +3428,7 @@ function Handle-BackgroundResult {
         $internetSeconds = [double](Get-PayloadValue -Payload $Result -Name 'Seconds')
         $internetKBps = [double](Get-PayloadValue -Payload $Result -Name 'KilobytesPerSecond')
         $internetSource = [string](Get-PayloadValue -Payload $Result -Name 'Source')
-        if ([string]::IsNullOrWhiteSpace($internetSource)) { $internetSource = "Cloudflare/Cachefly" }
+        if ([string]::IsNullOrWhiteSpace($internetSource)) { $internetSource = "Cloudflare/OVH/Cachefly" }
         if ($internetKBps -le 0 -and $internetBytes -gt 0 -and $internetSeconds -gt 0) {
             $internetKBps = ($internetBytes / 1024.0) / $internetSeconds
         }
@@ -3763,7 +3781,7 @@ function Handle-BackgroundResult {
         $speedSeconds = [double](Get-PayloadValue -Payload $resultData -Name 'Seconds')
         $speedKBps = [double](Get-PayloadValue -Payload $resultData -Name 'KilobytesPerSecond')
         $speedSource = [string](Get-PayloadValue -Payload $resultData -Name 'Source')
-        if ([string]::IsNullOrWhiteSpace($speedSource)) { $speedSource = "Cloudflare/Cachefly" }
+        if ([string]::IsNullOrWhiteSpace($speedSource)) { $speedSource = "Cloudflare/OVH/Cachefly" }
         if ($speedKBps -le 0 -and $speedBytes -gt 0 -and $speedSeconds -gt 0) {
             $speedKBps = ($speedBytes / 1024.0) / $speedSeconds
         }
@@ -4500,7 +4518,7 @@ $btnClearLog.Add_Click({
 $btnFast.Add_Click({
     try {
         # Fast.com no publica un endpoint estable para PowerShell; se abre su
-        # prueba oficial en el navegador. "Medir Internet" usa Cloudflare/Cachefly.
+        # prueba oficial en el navegador. "Medir Internet" usa Cloudflare/OVH/Cachefly.
         $null = Start-Process -FilePath 'https://fast.com/es/#'
         Write-Log "Fast.com abierto en el navegador para realizar la prueba." "INFO"
     }

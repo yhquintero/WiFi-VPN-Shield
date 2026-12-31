@@ -10,10 +10,14 @@
     plan de energía de máximo rendimiento, TCP/QoS y KeepAlive para VPN. Crea una copia de
     seguridad en %LOCALAPPDATA%\WiFi-VPN-Shield antes de modificar valores y permite restaurarla.
 
+    Al abrirse, la UI inicia automáticamente el escaneo, la selección de la red visible
+    más fuerte con perfil guardado, la conexión, la optimización y la vigilancia VPN.
     La medición manual descarga aproximadamente 4 MiB y calcula Mbps. El monitor Internet
-    en vivo repite muestras de descarga cada 10 segundos y se muestra por separado del Wi-Fi.
-    Ambas son estimaciones de extremo a extremo, no garantías del plan contratado.
-    El botón Fast.com abre la prueba oficial en el navegador; la medición automática usa Cloudflare.
+    repite muestras de descarga y se muestra por separado del Wi-Fi nominal y de RX/TX.
+    Fast.com se ofrece primero como prueba oficial en el navegador; como no tiene una API
+    pública estable para PowerShell, la medición automática usa Cloudflare y Cachefly.
+    Los gráficos muestran descarga real de Internet y contadores del adaptador VPN activo.
+    La recuperación es automática, pero no garantiza una VPN permanente ni supera el plan contratado.
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\WiFi-VPN-Shield-v4.ps1
 #>
@@ -22,6 +26,16 @@ param(
     [string]$Mode = "UI",
     [string]$Payload = "{}"
 )
+
+# Compatibilidad con trabajadores antiguos que recibían "Modo|base64:..." en
+# un único argumento. Los trabajos nuevos usan $using: y parámetros nombrados.
+if (-not [string]::IsNullOrWhiteSpace($Mode) -and $Mode.Contains('|')) {
+    $modeParts = @($Mode -split '\|', 2)
+    if ($modeParts.Count -eq 2 -and $modeParts[1].StartsWith('base64:')) {
+        $Mode = $modeParts[0]
+        $Payload = $modeParts[1]
+    }
+}
 
 Set-StrictMode -Version 1.0
 $ErrorActionPreference = "Stop"
@@ -315,51 +329,65 @@ function Get-AvailableWiFiNetworks {
 function Find-WiFiProfile {
     param([string]$SSID)
 
+    if ([string]::IsNullOrWhiteSpace($SSID)) { return $null }
     $raw = & netsh wlan show profiles 2>&1 | Out-String
     $exitCode = $LASTEXITCODE
     $raw = Repair-NetshText -Text $raw
     if ($exitCode -ne 0) { throw "netsh wlan show profiles falló ($exitCode): $raw" }
 
+    # netsh no tiene una salida única: algunas versiones imprimirán
+    # "All User Profile : nombre" y otras un encabezado seguido de entradas
+    # indentadas. Reconocemos ambas formas, incluidos los rótulos largos en
+    # español e inglés, sin depender de que el perfil se llame como el SSID.
     $profiles = New-Object System.Collections.Generic.List[string]
+    $profileSection = $false
     foreach ($line in ($raw -split "`r?`n")) {
-        # Windows en español suele imprimir "Perfil de usuario : nombre"; en
-        # inglés puede imprimir "All User Profile : nombre" o "User Profile : nombre".
-        # Se valida la etiqueta completa para no confundirla con otras líneas.
+        $trimmed = $line.Trim()
+        if ($trimmed -eq "" -or $trimmed -match '^-+$') { continue }
         $parts = @($line -split ':', 2)
-        if ($parts.Count -ne 2) { continue }
-        $label = $parts[0].Trim()
-        if ($label -notmatch '(?i)(?:^|\s)(?:perfil|profile)(?:\s+de\s+usuario)?$') { continue }
-        $profile = $parts[1].Trim()
-        if ($profile -ne "" -and -not $profiles.Contains($profile)) { [void]$profiles.Add($profile) }
+        $label = if ($parts.Count -eq 2) { $parts[0].Trim() } else { "" }
+        $value = if ($parts.Count -eq 2) { $parts[1].Trim() } else { "" }
+        $isProfileHeading = $label -match '(?i)^(?:all\s+user\s+profiles?\b.*|user\s+profiles?\b.*|profiles?\s+of\s+user\b.*|profiles?\b.*|perfil(?:es)?(?:\s+de\s+usuario)?\b.*)$'
+        if ($isProfileHeading) {
+            $profileSection = $true
+            if ($value -ne "" -and -not $profiles.Contains($value)) { [void]$profiles.Add($value) }
+            continue
+        }
+        # Las entradas de perfil suelen estar indentadas y pueden contener ':'.
+        if ($profileSection -and $line -match '^\s+\S') {
+            if (-not $profiles.Contains($trimmed)) { [void]$profiles.Add($trimmed) }
+            continue
+        }
+        if ($parts.Count -eq 2) { $profileSection = $false }
     }
 
     if ($profiles.Count -eq 0) {
         Write-WorkerLog "No se reconoció ningún perfil en la salida de 'netsh wlan show profiles'." "WARN"
     }
     foreach ($profile in $profiles) {
-        if ($profile -eq $SSID) { return $profile }
+        if ($profile -ieq $SSID) { return $profile }
     }
 
-    # Si el SSID coincide con el nombre del perfil, esta consulta directa también
-    # funciona cuando netsh cambia el formato de la lista de perfiles.
+    # Consulta directa cuando el nombre del perfil coincide con el SSID.
     $directProfile = & netsh wlan show profile name="$SSID" 2>&1 | Out-String
+    $directProfile = Repair-NetshText -Text $directProfile
     if ($LASTEXITCODE -eq 0) {
         foreach ($line in ($directProfile -split "`r?`n")) {
-            if ($line -match '^\s*SSID\s*:\s*(.+)$') {
+            if ($line -match '^\s*(?:SSID|nombre\s+de\s+la\s+red|network\s+name)\s*:\s*(.+)$') {
                 if ($matches[1].Trim() -ceq $SSID) { return $SSID }
                 break
             }
         }
     }
 
-    # Un perfil puede tener otro nombre que el SSID. En ese caso se inspecciona en worker.
+    # Un perfil puede tener otro nombre que el SSID; hay que inspeccionarlo.
     foreach ($profile in $profiles) {
         $profileRaw = & netsh wlan show profile name="$profile" 2>&1 | Out-String
         $profileExitCode = $LASTEXITCODE
         $profileRaw = Repair-NetshText -Text $profileRaw
         if ($profileExitCode -ne 0) { continue }
         foreach ($line in ($profileRaw -split "`r?`n")) {
-            if ($line -match '^\s*SSID\s*:\s*(.+)$') {
+            if ($line -match '^\s*(?:SSID|nombre\s+de\s+la\s+red|network\s+name)\s*:\s*(.+)$') {
                 if ($matches[1].Trim() -ceq $SSID) { return $profile }
                 break
             }
@@ -484,6 +512,78 @@ function Connect-ToTarget {
     return [pscustomobject]@{ Success = $false; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current; Message = $message }
 }
 
+function Invoke-AutoWorkflow {
+    param([string]$AdapterName)
+
+    if ([string]::IsNullOrWhiteSpace($AdapterName)) {
+        $adapter = Get-WiFiAdapter
+        if ($null -ne $adapter) { $AdapterName = [string]$adapter.Name }
+    }
+    if ([string]::IsNullOrWhiteSpace($AdapterName)) { throw "No se detectó un adaptador Wi-Fi físico." }
+
+    $networks = @(Get-AvailableWiFiNetworks)
+    if ($networks.Count -eq 0) {
+        return [pscustomobject]@{ Success = $false; Networks = @(); Message = "No se encontraron redes Wi-Fi visibles." }
+    }
+
+    # Solo se proponen redes que Windows pueda conectar sin pedir credenciales
+    # interactivas. La señal más alta tiene prioridad; se prueban las demás si
+    # la mejor no completa una conexión con IP y gateway válidos.
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($network in $networks) {
+        $ssid = [string]$network.SSID
+        if ([string]::IsNullOrWhiteSpace($ssid)) { continue }
+        try { $profileName = Find-WiFiProfile -SSID $ssid }
+        catch {
+            Write-WorkerLog "No se pudo consultar el perfil de '$ssid': $($_.Exception.Message)" "WARN"
+            continue
+        }
+        if ([string]::IsNullOrWhiteSpace($profileName)) { continue }
+        [void]$candidates.Add([pscustomobject]@{
+            SSID = $ssid; ProfileName = [string]$profileName; Signal = [int]$network.Signal
+        })
+    }
+    if ($candidates.Count -eq 0) {
+        return [pscustomobject]@{
+            Success = $false; Networks = $networks
+            Message = "Hay redes visibles, pero ninguna tiene un perfil guardado. Conéctate una vez desde Windows y repite el proceso."
+        }
+    }
+
+    $orderedCandidates = @($candidates.ToArray() | Sort-Object -Property Signal -Descending)
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($candidate in $orderedCandidates) {
+        Write-WorkerLog "Probando automáticamente '$($candidate.SSID)' (señal $($candidate.Signal)%)." "CYAN"
+        $connection = Connect-ToTarget -SSID $candidate.SSID -ProfileName $candidate.ProfileName -AdapterName $AdapterName
+        if (-not $connection.Success) {
+            [void]$errors.Add("$($candidate.SSID): $($connection.Message)")
+            continue
+        }
+
+        $optimization = $null
+        $optimizationError = $null
+        try { $optimization = Invoke-Optimization -AdapterName $AdapterName }
+        catch {
+            $optimizationError = $_.Exception.Message
+            Write-WorkerLog "La conexión funcionó, pero la optimización no se completó: $optimizationError" "WARN"
+        }
+        $message = "Conexión automática completada en '$($candidate.SSID)'."
+        if ($null -ne $optimizationError) { $message += " Optimización pendiente: $optimizationError" }
+        return [pscustomobject]@{
+            Success = $true; SSID = [string]$candidate.SSID; ProfileName = [string]$candidate.ProfileName
+            AdapterName = [string]$AdapterName; Signal = [int]$candidate.Signal
+            LockApplied = [bool]$connection.LockApplied; Current = $connection.Current
+            Optimization = $optimization; OptimizationError = $optimizationError
+            Networks = $networks; Message = $message
+        }
+    }
+
+    return [pscustomobject]@{
+        Success = $false; Networks = $networks
+        Message = "No se pudo conectar automáticamente a ninguna red con perfil. $($errors -join ' | ')"
+    }
+}
+
 function Get-VPNAdapters {
     $list = New-Object System.Collections.Generic.List[object]
     $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue)
@@ -501,6 +601,56 @@ function Get-ActiveVPNInterface {
     $vpn = @(Get-VPNAdapters | Where-Object { $_.Status -eq "Up" } | Select-Object -First 1)
     if ($vpn.Count -gt 0) { return $vpn[0] }
     return $null
+}
+
+function Get-VPNEndpointDetails {
+    param([object]$Adapter)
+
+    $details = [pscustomobject]@{ Server = ""; LocalIP = ""; Description = "" }
+    if ($null -eq $Adapter) { return $details }
+    $details.Description = [string]$Adapter.InterfaceDescription
+    try {
+        $vpnAddress = Get-NetIPAddress -InterfaceIndex $Adapter.InterfaceIndex -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.AddressFamily -eq 'IPv4' -and $_.IPAddress -ne '0.0.0.0' -and
+                $_.IPAddress -ne '127.0.0.1' -and $_.IPAddress -notlike '169.254.*'
+            } | Select-Object -First 1
+        if ($null -ne $vpnAddress) { $details.LocalIP = [string]$vpnAddress.IPAddress }
+    }
+    catch { }
+
+    # OpenVPN/WireGuard y otros clientes pueden tener el túnel en un proceso de
+    # servicio, no en la ventana gráfica. Buscamos un endpoint remoto solo en
+    # esos procesos; si Windows no lo expone, devolvemos una cadena vacía.
+    $processIds = @()
+    try {
+        $vpnProcesses = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '(?i)openvpn|ovpnagent|wireguard|wg-quic|softether|anyconnect|globalprotect|forticlient|pulse|nordvpn' }
+        $processIds = @($vpnProcesses | ForEach-Object { [int]$_.ProcessId })
+    }
+    catch { }
+    if ($processIds.Count -eq 0) { return $details }
+
+    $connections = @()
+    try { $connections += @(Get-NetTCPConnection -OwningProcess $processIds -ErrorAction SilentlyContinue) } catch { }
+    try {
+        if (Get-Command Get-NetUDPConnection -ErrorAction SilentlyContinue) {
+            $connections += @(Get-NetUDPConnection -OwningProcess $processIds -ErrorAction SilentlyContinue)
+        }
+    }
+    catch { }
+    $remote = $connections | Where-Object {
+        $null -ne $_.RemoteAddress -and
+        $_.RemoteAddress -ne '0.0.0.0' -and $_.RemoteAddress -ne '::' -and
+        $_.RemoteAddress -ne '127.0.0.1' -and $_.RemoteAddress -ne '::1' -and
+        [int]$_.RemotePort -gt 0
+    } | Select-Object -First 1
+    if ($null -ne $remote) {
+        $address = [string]$remote.RemoteAddress
+        if ($address.Contains(':')) { $address = "[$address]" }
+        $details.Server = ("{0}:{1}" -f $address, [int]$remote.RemotePort)
+    }
+    return $details
 }
 
 function Get-LinkStatistics {
@@ -524,6 +674,22 @@ function Get-LinkStatistics {
     return [pscustomobject]@{
         LinkMbps = $linkMbps; RxBytes = $received; TxBytes = $sent; Timestamp = [DateTime]::UtcNow
     }
+}
+
+function Get-AdapterRateDelta {
+    param([object]$Current, [object]$Previous)
+    $rxMbps = 0.0
+    $txMbps = 0.0
+    if ($null -ne $Current -and $null -ne $Previous) {
+        $elapsed = ($Current.Timestamp - $Previous.Timestamp).TotalSeconds
+        if ($elapsed -gt 0) {
+            $rxBytesDelta = ([double]$Current.RxBytes) - ([double]$Previous.RxBytes)
+            $txBytesDelta = ([double]$Current.TxBytes) - ([double]$Previous.TxBytes)
+            $rxMbps = [math]::Max(0.0, ($rxBytesDelta * 8.0 / [double]$elapsed) / 1000000.0)
+            $txMbps = [math]::Max(0.0, ($txBytesDelta * 8.0 / [double]$elapsed) / 1000000.0)
+        }
+    }
+    return [pscustomobject]@{ RxMbps = $rxMbps; TxMbps = $txMbps }
 }
 
 function Get-RegistrySnapshot {
@@ -1083,6 +1249,9 @@ function Invoke-SpeedTest {
     if ($MinimumBytes -lt 1) { $MinimumBytes = 1 }
     if ($MaxBytes -lt $Bytes) { $MaxBytes = $Bytes }
     if ($null -eq $Urls -or $Urls.Count -eq 0) {
+        # Fast.com no publica una API de medición estable para PowerShell; su
+        # prueba oficial se abre desde la UI. Cloudflare es la alternativa
+        # automática y Cachefly es el fallback posterior.
         $Urls = @(
             "https://speed.cloudflare.com/__down?bytes=$Bytes",
             'https://cachefly.cachefly.net/10mb.test'
@@ -1100,15 +1269,15 @@ function Invoke-SpeedTest {
         $client.MaxResponseContentBufferSize = $MaxBytes
         foreach ($url in $Urls) {
             $response = $null
+            $stream = $null
             try {
-                # Cloudflare puede responder 403 a clientes sin cabeceras de
-                # navegador. Se usan valores estándar, sin ocultar errores HTTP.
                 $client.DefaultRequestHeaders.Referrer = $null
                 [void]$client.DefaultRequestHeaders.UserAgent.Clear()
                 [void]$client.DefaultRequestHeaders.UserAgent.ParseAdd('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36')
                 if ($url -like 'https://speed.cloudflare.com/*') {
                     $client.DefaultRequestHeaders.Referrer = [System.Uri]'https://speed.cloudflare.com/'
                 }
+
                 $watch = [System.Diagnostics.Stopwatch]::StartNew()
                 $response = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
                 if (-not $response.IsSuccessStatusCode) {
@@ -1116,38 +1285,72 @@ function Invoke-SpeedTest {
                     continue
                 }
                 if ($null -eq $response.Content) { throw "La respuesta HTTP no contiene cuerpo." }
+
+                $requiredMinimum = [long]$MinimumBytes
+                $bytesMatch = [regex]::Match($url, '[?&]bytes=(\d+)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                if ($bytesMatch.Success) {
+                    $requiredMinimum = [math]::Max($requiredMinimum, [long]$bytesMatch.Groups[1].Value)
+                }
+                if ($requiredMinimum -gt $MaxBytes) { throw "El tamaño solicitado supera el límite de medición." }
+
                 $expectedBytes = $response.Content.Headers.ContentLength
-                if ($null -ne $expectedBytes -and $expectedBytes.HasValue -and $expectedBytes.Value -lt $MinimumBytes) {
-                    throw "Respuesta demasiado pequeña (${expectedBytes.Value} bytes); no es una medición válida."
+                if ($null -ne $expectedBytes -and $expectedBytes.HasValue) {
+                    if ($expectedBytes.Value -lt $requiredMinimum) {
+                        throw "Respuesta demasiado pequeña (${expectedBytes.Value} bytes); no es una medición válida."
+                    }
+                    if ($expectedBytes.Value -gt $MaxBytes) {
+                        throw "Respuesta superior al límite de medición (${expectedBytes.Value} bytes)."
+                    }
                 }
                 $contentType = if ($null -ne $response.Content.Headers.ContentType) { [string]$response.Content.Headers.ContentType } else { "" }
-                if ($contentType -match 'text/html|application/json') {
+                if ($contentType -match 'text/html|application/json|text/plain') {
                     throw "La respuesta HTTP no es un archivo de prueba ($contentType)."
                 }
 
-                # Bufferizar el cuerpo evita lecturas vacías con streams en PowerShell 5.1.
-                $body = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+                # Leer por bloques evita guardar toda la descarga en memoria y
+                # evita incluir una bufferización posterior en el tiempo medido.
+                $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                $buffer = [byte[]]::new(65536)
+                $total = [long]0
+                while ($true) {
+                    $read = $stream.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) { break }
+                    if ($total -eq 0) {
+                        $previewLength = [int][Math]::Min([int]$read, 32)
+                        $preview = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $previewLength)
+                        if ($preview -match '(?i)forbidden|access denied|<!doctype|<html') {
+                            throw "La respuesta es un error HTML/texto, no una medición."
+                        }
+                    }
+                    $total += [long]$read
+                    if ($total -gt $MaxBytes) { throw "La descarga superó el límite de $MaxBytes bytes." }
+                }
                 $watch.Stop()
-                $total = [long]($body.Length)
-                $elapsedSeconds = [double]($watch.Elapsed.TotalSeconds)
+                $elapsedSeconds = [double]$watch.Elapsed.TotalSeconds
+
                 if ($null -ne $expectedBytes -and $expectedBytes.HasValue -and $expectedBytes.Value -gt 0 -and $total -ne $expectedBytes.Value) {
                     throw "Descarga incompleta: se recibieron $total de $($expectedBytes.Value) bytes."
                 }
-                if ($total -lt $MinimumBytes) {
-                    throw "Respuesta demasiado pequeña ($total bytes); no es una medición válida."
+                if ($total -lt $requiredMinimum) {
+                    throw "Respuesta demasiado pequeña o incompleta ($total bytes); se esperaba al menos $requiredMinimum."
                 }
                 if ($elapsedSeconds -le 0) { throw "Tiempo de medición no válido." }
 
                 $mbps = ([double]$total * 8.0 / $elapsedSeconds) / 1000000.0
-                $megabytes = ([double]$total / 1048576.0) / $elapsedSeconds
+                $kilobytesPerSecond = ([double]$total / 1024.0) / $elapsedSeconds
                 $roundedMbps = [math]::Round($mbps, 2)
                 if ($roundedMbps -le 0) { throw "Velocidad calculada no válida ($roundedMbps Mbps)." }
+                $sourceName = if ($url -like '*fast.com*') { 'Fast.com' }
+                    elseif ($url -like '*cloudflare*') { 'Cloudflare' }
+                    elseif ($url -like '*cachefly*') { 'Cachefly' }
+                    else { $url }
                 if (-not $Quiet) {
                     Write-WorkerLog "Descarga '$url': $total bytes en $([math]::Round($elapsedSeconds, 3)) s = $roundedMbps Mbps." "INFO"
                 }
                 return [pscustomobject]@{
-                    Success = $true; Url = $url; Bytes = $total; Seconds = $elapsedSeconds
-                    Mbps = $roundedMbps; MegabytesPerSecond = [math]::Round($megabytes, 2)
+                    Success = $true; Url = $url; Source = $sourceName; Bytes = $total; Seconds = $elapsedSeconds
+                    Mbps = $roundedMbps; KilobytesPerSecond = [math]::Round($kilobytesPerSecond, 2)
+                    MeasuredAt = (Get-Date).ToString('o')
                     Message = "Medición completada: $roundedMbps Mbps ($total bytes)."
                 }
             }
@@ -1155,6 +1358,7 @@ function Invoke-SpeedTest {
                 $lastError = "$url -> $($_.Exception.Message)"
             }
             finally {
+                if ($null -ne $stream) { $stream.Dispose() }
                 if ($null -ne $response) { $response.Dispose() }
             }
         }
@@ -1171,13 +1375,14 @@ function Start-InternetMonitorWorker {
     if ($IntervalSeconds -lt 5) { $IntervalSeconds = 5 }
     $sampleBytes = 1048576
     $sampleUrl = "https://speed.cloudflare.com/__down?bytes=$sampleBytes"
+    $sampleUrls = @($sampleUrl, 'https://cachefly.cachefly.net/10mb.test')
     $lastErrorLog = [DateTime]::MinValue
     Write-WorkerLog "Monitor de Internet iniciado: descarga estimada cada $IntervalSeconds segundos." "CYAN"
 
     while ($true) {
         $sample = $null
         try {
-            $sample = Invoke-SpeedTest -Bytes $sampleBytes -TimeoutSeconds 20 -MinimumBytes 262144 -MaxBytes 2097152 -Urls @($sampleUrl) -Quiet
+            $sample = Invoke-SpeedTest -Bytes $sampleBytes -TimeoutSeconds 20 -MinimumBytes 1048576 -MaxBytes 11534336 -Urls $sampleUrls -Quiet
         }
         catch {
             $sample = [pscustomobject]@{ Success = $false; Message = $_.Exception.Message }
@@ -1187,6 +1392,8 @@ function Start-InternetMonitorWorker {
             Queue-WorkerEvent -Event ([pscustomobject]@{
                 Kind = "Internet"; Action = "InternetMonitor"; Success = $true
                 Mbps = [double]($sample.Mbps); Bytes = [long]($sample.Bytes); Seconds = [double]($sample.Seconds)
+                KilobytesPerSecond = [double]($sample.KilobytesPerSecond); Source = [string]$sample.Source
+                MeasuredAt = [string]$sample.MeasuredAt
                 Url = [string]$sample.Url; Log = $false; Level = "INFO"; Message = [string]$sample.Message
             })
         }
@@ -1196,13 +1403,77 @@ function Start-InternetMonitorWorker {
             if ($logError) { $lastErrorLog = Get-Date }
             Queue-WorkerEvent -Event ([pscustomobject]@{
                 Kind = "Internet"; Action = "InternetMonitor"; Success = $false
-                Mbps = 0.0; Bytes = 0; Seconds = 0.0; Url = $sampleUrl
+                Mbps = 0.0; Bytes = 0; Seconds = 0.0; KilobytesPerSecond = 0.0
+                Source = "Cloudflare/Cachefly"; Url = ($sampleUrls -join ', ')
                 Log = $logError; Level = "WARN"; Message = $message
             })
         }
         Flush-WorkerEvents
         Start-Sleep -Seconds $IntervalSeconds
     }
+}
+
+function Queue-MonitorStatus {
+    param(
+        [string]$State, [object]$Current, [string]$VpnText, [bool]$VpnUp,
+        [double]$LinkMbps, [double]$RxMbps, [double]$TxMbps,
+        [double]$VpnRxMbps, [double]$VpnTxMbps,
+        [bool]$Log, [string]$Level, [string]$Message,
+        [string]$VpnServer = "", [string]$VpnLocalIP = "", [double]$VpnDurationSeconds = 0.0
+    )
+    $vpnRxKBps = ($VpnRxMbps * 1000.0 / 8.0) / 1024.0
+    $vpnTxKBps = ($VpnTxMbps * 1000.0 / 8.0) / 1024.0
+    Queue-WorkerEvent -Event ([pscustomobject]@{
+        Kind = "Monitor"; Action = "Monitor"; State = $State; SSID = [string]$Current.SSID
+        Signal = $Current.Signal; IPv4 = [string]$Current.IPv4; Gateway = [string]$Current.Gateway
+        Vpn = $VpnText; VpnUp = $VpnUp; LinkMbps = $LinkMbps
+        RxMbps = [math]::Round($RxMbps, 2); TxMbps = [math]::Round($TxMbps, 2)
+        VpnRxMbps = [math]::Round($VpnRxMbps, 4); VpnTxMbps = [math]::Round($VpnTxMbps, 4)
+        VpnRxKBps = [math]::Round($vpnRxKBps, 2); VpnTxKBps = [math]::Round($vpnTxKBps, 2)
+        VpnServer = $VpnServer; VpnLocalIP = $VpnLocalIP
+        VpnDurationSeconds = [math]::Round($VpnDurationSeconds, 1)
+        Log = $Log; Level = $Level; Message = $Message
+    })
+}
+
+function Recover-VPN {
+    param([string]$AdapterName)
+
+    $changed = $false
+    # Solo se reinician servicios VPN existentes. No se reinicia el adaptador
+    # físico Wi-Fi ni se ejecutan reparaciones de TCP/IP automáticas.
+    foreach ($serviceName in @('OpenVPNService', 'ovpnagent')) {
+        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if ($null -eq $service) { continue }
+        try {
+            Restart-Service -Name $serviceName -Force -ErrorAction Stop
+            Write-WorkerLog "Servicio VPN '$serviceName' reiniciado." "SUCCESS"
+            $changed = $true
+        }
+        catch { Write-WorkerLog "No se pudo reiniciar '$serviceName': $($_.Exception.Message)" "WARN" }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($AdapterName)) {
+        try {
+            $vpnAdapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue
+            if ($null -ne $vpnAdapter -and $vpnAdapter.Status -ne 'Up') {
+                if ($vpnAdapter.Status -eq 'Disabled') {
+                    Enable-NetAdapter -Name $AdapterName -Confirm:$false -ErrorAction Stop | Out-Null
+                }
+                else {
+                    Restart-NetAdapter -Name $AdapterName -Confirm:$false -ErrorAction Stop | Out-Null
+                }
+                Write-WorkerLog "Adaptador VPN '$AdapterName' recuperado; el Wi-Fi no fue reiniciado." "SUCCESS"
+                $changed = $true
+            }
+        }
+        catch { Write-WorkerLog "No se pudo recuperar el adaptador VPN '$AdapterName': $($_.Exception.Message)" "WARN" }
+    }
+
+    if (-not $changed) {
+        Write-WorkerLog "La VPN sigue inactiva; abre OpenVPN Connect y reconecta el perfil si el cliente no lo hace solo." "WARN"
+    }
+    return [pscustomobject]@{ Changed = $changed; Message = "Recuperación de VPN finalizada." }
 }
 
 function Start-MonitorWorker {
@@ -1217,16 +1488,23 @@ function Start-MonitorWorker {
     if ([string]::IsNullOrWhiteSpace($ProfileName)) { throw "No se encontró el perfil de '$SSID'." }
 
     $previousStats = $null
+    $previousVpnStats = $null
+    $previousVpnName = ""
+    $knownVpnName = ""
+    $knownVpnDescription = ""
+    $vpnEverUp = $false
     $failures = 0
     $reconnectAttempts = 0
     $nextReconnect = [DateTime]::MinValue
     $nextRestart = [DateTime]::MinValue
     $lastVpnUp = $false
-    $lastVpnDescription = ""
+    $vpnConnectedSince = [DateTime]::MinValue
+    $vpnDetails = $null
+    $nextVpnDetailsRefresh = [DateTime]::MinValue
     $lastVpnRecovery = [DateTime]::MinValue
     $lastState = "Starting"
     $lastErrorLog = [DateTime]::MinValue
-    Write-WorkerLog "Vigilancia iniciada para '$SSID'. Se revisará el enlace cada 3 segundos sin bloquear la UI." "CYAN"
+    Write-WorkerLog "Vigilancia iniciada para '$SSID'. Revisa Wi-Fi, servicios VPN y tráfico cada 3 segundos." "CYAN"
 
     while ($true) {
         try {
@@ -1237,22 +1515,71 @@ function Start-MonitorWorker {
             $txMbps = 0.0
             $linkMbps = 0.0
             if ($null -ne $stats) {
-                $linkMbps = [double]($stats.LinkMbps)
-                if ($null -ne $previousStats) {
-                    $elapsed = ($stats.Timestamp - $previousStats.Timestamp).TotalSeconds
-                    if ($elapsed -gt 0) {
-                        $rxBytesDelta = ([double]$stats.RxBytes) - ([double]$previousStats.RxBytes)
-                        $txBytesDelta = ([double]$stats.TxBytes) - ([double]$previousStats.TxBytes)
-                        $rxMbps = [math]::Max(0.0, ($rxBytesDelta * 8.0 / ([double]$elapsed)) / 1000000.0)
-                        $txMbps = [math]::Max(0.0, ($txBytesDelta * 8.0 / ([double]$elapsed)) / 1000000.0)
-                    }
-                }
+                $linkMbps = [double]$stats.LinkMbps
+                $wifiRates = Get-AdapterRateDelta -Current $stats -Previous $previousStats
+                $rxMbps = [double]$wifiRates.RxMbps
+                $txMbps = [double]$wifiRates.TxMbps
                 $previousStats = $stats
             }
 
-            $vpn = Get-ActiveVPNInterface
-            $vpnUp = $null -ne $vpn
-            $vpnText = if ($vpnUp) { "ACTIVA ($($vpn.Name))" } else { "Inactiva" }
+            $vpnAdapters = @(Get-VPNAdapters)
+            $vpn = @($vpnAdapters | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1)
+            $knownVpn = @($vpnAdapters | Select-Object -First 1)
+            if ($knownVpn.Count -gt 0 -and $null -ne $knownVpn[0]) {
+                $knownVpnName = [string]$knownVpn[0].Name
+                $knownVpnDescription = [string]$knownVpn[0].InterfaceDescription
+            }
+            $vpnUp = ($vpn.Count -gt 0 -and $null -ne $vpn[0])
+            if ($vpnUp) { $vpnEverUp = $true }
+            $vpnName = if ($vpnUp) { [string]$vpn[0].Name } else { "" }
+            if ($vpnUp) {
+                if (-not $lastVpnUp -or $previousVpnName -cne $vpnName) { $vpnConnectedSince = Get-Date }
+                if ($null -eq $vpnDetails -or (Get-Date) -ge $nextVpnDetailsRefresh -or $previousVpnName -cne $vpnName) {
+                    try {
+                        $vpnDetails = Get-VPNEndpointDetails -Adapter $vpn[0]
+                        $nextVpnDetailsRefresh = (Get-Date).AddSeconds(15)
+                    }
+                    catch {
+                        $vpnDetails = $null
+                        Write-WorkerLog "No se pudieron leer los detalles del endpoint VPN: $($_.Exception.Message)" "WARN"
+                    }
+                }
+            }
+            else {
+                $vpnConnectedSince = [DateTime]::MinValue
+                $vpnDetails = $null
+                $nextVpnDetailsRefresh = [DateTime]::MinValue
+            }
+            $vpnRxMbps = 0.0
+            $vpnTxMbps = 0.0
+            if ($vpnUp) {
+                if ($previousVpnName -cne $vpnName) { $previousVpnStats = $null }
+                $previousVpnName = $vpnName
+                try {
+                    $vpnStats = Get-LinkStatistics -AdapterName $vpnName
+                    $vpnRates = Get-AdapterRateDelta -Current $vpnStats -Previous $previousVpnStats
+                    $vpnRxMbps = [double]$vpnRates.RxMbps
+                    $vpnTxMbps = [double]$vpnRates.TxMbps
+                    $previousVpnStats = $vpnStats
+                }
+                catch {
+                    $previousVpnStats = $null
+                    Write-WorkerLog "No se pudieron leer los contadores del adaptador VPN: $($_.Exception.Message)" "WARN"
+                }
+            }
+            else {
+                $previousVpnStats = $null
+                $previousVpnName = ""
+            }
+            $vpnText = if ($vpnUp) { "ACTIVA ($($vpn[0].Name))" }
+                elseif (-not [string]::IsNullOrWhiteSpace($knownVpnName)) { "Inactiva ($knownVpnName)" }
+                else { "No detectada" }
+            $vpnDurationSeconds = if ($vpnUp -and $vpnConnectedSince -ne ([DateTime]::MinValue)) {
+                [math]::Max(0.0, ((Get-Date) - $vpnConnectedSince).TotalSeconds)
+            } else { 0.0 }
+            $vpnServer = if ($null -ne $vpnDetails) { [string](Get-PayloadValue -Payload $vpnDetails -Name 'Server') } else { "" }
+            $vpnLocalIP = if ($null -ne $vpnDetails) { [string](Get-PayloadValue -Payload $vpnDetails -Name 'LocalIP') } else { "" }
+
             $wifiOk = ($current.Connected -and $current.SSID -ceq $SSID -and $current.LinkHealthy)
             $state = if ($wifiOk) { "Connected" } else { "Warning" }
             $eventLog = $false
@@ -1268,12 +1595,10 @@ function Start-MonitorWorker {
                 if ($failures -ge 2 -and (Get-Date) -ge $nextReconnect) {
                     $state = "Connecting"
                     $eventLog = $true; $eventLevel = "CYAN"; $eventMessage = "Reintentando conexión dirigida a '$SSID'."
-                    Queue-WorkerEvent -Event ([pscustomobject]@{
-                        Kind = "Monitor"; Action = "Monitor"; State = $state; SSID = [string]$current.SSID
-                        Signal = $current.Signal; IPv4 = [string]$current.IPv4; Gateway = [string]$current.Gateway
-                        Vpn = $vpnText; LinkMbps = $linkMbps; RxMbps = [math]::Round($rxMbps, 2); TxMbps = [math]::Round($txMbps, 2)
-                        Log = $eventLog; Level = $eventLevel; Message = $eventMessage
-                    })
+                    Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
+                        -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
+                        -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
+                        -Log $eventLog -Level $eventLevel -Message $eventMessage
                     Flush-WorkerEvents
                     $eventLog = $false
                     $result = Connect-ToTarget -SSID $SSID -ProfileName $ProfileName -AdapterName $AdapterName
@@ -1287,20 +1612,18 @@ function Start-MonitorWorker {
                         $reconnectAttempts++
                         $nextReconnect = (Get-Date).AddSeconds(10)
                         if ($reconnectAttempts -ge 3 -and (Get-Date) -ge $nextRestart) {
-                            $state = "Restarting"; $eventLog = $true; $eventLevel = "WARN"; $eventMessage = "Reintentando reiniciar el adaptador Wi-Fi."
-                            Queue-WorkerEvent -Event ([pscustomobject]@{
-                                Kind = "Monitor"; Action = "Monitor"; State = $state; SSID = [string]$current.SSID
-                                Signal = $current.Signal; IPv4 = [string]$current.IPv4; Gateway = [string]$current.Gateway
-                                Vpn = $vpnText; LinkMbps = $linkMbps; RxMbps = [math]::Round($rxMbps, 2); TxMbps = [math]::Round($txMbps, 2)
-                                Log = $true; Level = "WARN"; Message = $eventMessage
-                            })
+                            $state = "Restarting"; $eventLog = $true; $eventLevel = "WARN"; $eventMessage = "Reintentando reiniciar solo el adaptador Wi-Fi."
+                            Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
+                                -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
+                                -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
+                                -Log $true -Level "WARN" -Message $eventMessage
                             Flush-WorkerEvents
                             $eventLog = $false
                             try {
                                 Restart-NetAdapter -Name $AdapterName -Confirm:$false -ErrorAction Stop | Out-Null
-                                Write-WorkerLog "Adaptador '$AdapterName' reiniciado." "SUCCESS"
+                                Write-WorkerLog "Adaptador Wi-Fi '$AdapterName' reiniciado; no se tocaron los servicios VPN." "SUCCESS"
                             }
-                            catch { Write-WorkerLog "No se pudo reiniciar el adaptador: $($_.Exception.Message)" "ERROR" }
+                            catch { Write-WorkerLog "No se pudo reiniciar el adaptador Wi-Fi: $($_.Exception.Message)" "ERROR" }
                             Flush-WorkerEvents
                             $nextRestart = (Get-Date).AddSeconds(60)
                             $reconnectAttempts = 0
@@ -1316,30 +1639,20 @@ function Start-MonitorWorker {
                 $state = "Connected"
             }
 
-            if ($lastVpnUp -and -not $vpnUp -and $AutoVPN -and $lastVpnDescription -match 'OpenVPN|TAP-Windows' -and ((Get-Date) - $lastVpnRecovery).TotalSeconds -ge 60) {
+            # Si la VPN tuvo conexión y después desaparece, se recuperan solo
+            # sus servicios/adaptador. No se prometen reconexiones infinitas.
+            if ($AutoVPN -and $vpnEverUp -and -not $vpnUp -and ((Get-Date) - $lastVpnRecovery).TotalSeconds -ge 60) {
                 $lastVpnRecovery = Get-Date
-                Write-WorkerLog "La VPN se desconectó; intentando recuperar servicios OpenVPN (sin reiniciar Wi-Fi)." "WARN"
-                foreach ($serviceName in @('OpenVPNService', 'ovpnagent')) {
-                    $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
-                    if ($null -ne $service) {
-                        try {
-                            Restart-Service -Name $serviceName -Force -ErrorAction Stop
-                            Write-WorkerLog "Servicio '$serviceName' reiniciado." "SUCCESS"
-                        }
-                        catch { Write-WorkerLog "No se pudo reiniciar '$serviceName': $($_.Exception.Message)" "WARN" }
-                    }
-                }
+                Write-WorkerLog "La VPN se desconectó; intentando recuperación segura sin reiniciar Wi-Fi." "WARN"
+                $null = Recover-VPN -AdapterName $knownVpnName
                 Flush-WorkerEvents
             }
             $lastVpnUp = $vpnUp
-            $lastVpnDescription = if ($vpnUp) { [string]$vpn.InterfaceDescription } else { "" }
 
-            Queue-WorkerEvent -Event ([pscustomobject]@{
-                Kind = "Monitor"; Action = "Monitor"; State = $state; SSID = [string]$current.SSID
-                Signal = $current.Signal; IPv4 = [string]$current.IPv4; Gateway = [string]$current.Gateway
-                Vpn = $vpnText; LinkMbps = $linkMbps; RxMbps = [math]::Round($rxMbps, 2); TxMbps = [math]::Round($txMbps, 2)
-                Log = $eventLog; Level = $eventLevel; Message = $eventMessage
-            })
+            Queue-MonitorStatus -State $state -Current $current -VpnText $vpnText -VpnUp $vpnUp `
+                -LinkMbps $linkMbps -RxMbps $rxMbps -TxMbps $txMbps -VpnRxMbps $vpnRxMbps -VpnTxMbps $vpnTxMbps `
+                -VpnServer $vpnServer -VpnLocalIP $vpnLocalIP -VpnDurationSeconds $vpnDurationSeconds `
+                -Log $eventLog -Level $eventLevel -Message $eventMessage
             Flush-WorkerEvents
             $lastState = $state
         }
@@ -1382,6 +1695,12 @@ if ($Mode -ne "UI") {
         }
         $payload = ConvertFrom-Json $payloadJson
         switch ($Mode) {
+            "Auto" {
+                $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
+                $result = Invoke-AutoWorkflow -AdapterName $adapterName
+                Flush-WorkerEvents
+                Write-WorkerResult -Action "Auto" -Success $result.Success -Message $result.Message -Data $result
+            }
             "Scan" {
                 $adapter = Get-WiFiAdapter
                 $networks = @()
@@ -1401,6 +1720,10 @@ if ($Mode -ne "UI") {
             }
             "Connect" {
                 $ssid = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
+                if ([string]::IsNullOrWhiteSpace($ssid)) {
+                    throw "El payload del worker no contiene un SSID válido; no se intentará conectar."
+                }
+                Write-WorkerLog "SSID recibido correctamente en el worker: '$ssid'." "INFO"
                 $adapterName = [string](Get-PayloadValue -Payload $payload -Name 'AdapterName')
                 $result = Connect-ToTarget -SSID $ssid -AdapterName $adapterName
                 Flush-WorkerEvents
@@ -1526,12 +1849,29 @@ $script:BtnRefresh = $null
 $script:BtnDiag = $null
 $script:ChkAutoScroll = $null
 $script:ChkAutoVPN = $null
-$script:LinkText = "Enlace: --"
-$script:RxText = "RX: --"
-$script:TxText = "TX: --"
+$script:LinkText = "Wi-Fi nominal: --"
+$script:RxText = "Wi-Fi RX: --"
+$script:TxText = "Wi-Fi TX: --"
 $script:InternetMonitoring = $false
-$script:InternetText = "Internet ↓: sin medir"
-$script:SpeedTestText = "Test: sin medir"
+$script:InternetText = "Internet real ↓: sin medir"
+$script:SpeedTestText = "Prueba: sin medir"
+$script:AutoStarted = $false
+$script:AutoPendingStart = $false
+$script:AutoCompleted = $false
+$script:GraphSamples = New-Object System.Collections.Generic.List[object]
+$script:GraphPanel = $null
+$script:GraphSummaryLabel = $null
+$script:InternetKBps = 0.0
+$script:InternetSampleValid = $false
+$script:VpnRxKBps = 0.0
+$script:VpnTxKBps = 0.0
+$script:VpnSampleValid = $false
+$script:VpnStatusText = "No detectada"
+$script:VpnServer = ""
+$script:VpnLocalIP = ""
+$script:VpnConnectedSince = [DateTime]::MinValue
+$script:VpnDurationSeconds = 0.0
+$script:VpnDetailsLabel = $null
 
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
@@ -1576,6 +1916,154 @@ function Update-SpeedUI {
     }
 }
 
+function Format-Duration {
+    param([double]$Seconds)
+    if ($Seconds -lt 0 -or [double]::IsNaN($Seconds) -or [double]::IsInfinity($Seconds)) { $Seconds = 0.0 }
+    $span = [TimeSpan]::FromSeconds($Seconds)
+    return ("{0:00}:{1:00}:{2:00}" -f [int]$span.TotalHours, $span.Minutes, $span.Seconds)
+}
+
+function Update-VpnDetailsUI {
+    if ($null -eq $script:VpnDetailsLabel) { return }
+    $durationSeconds = [double]$script:VpnDurationSeconds
+    if ($script:VpnSampleValid -and $script:VpnConnectedSince -ne ([DateTime]::MinValue)) {
+        $durationSeconds = [math]::Max($durationSeconds, ((Get-Date) - $script:VpnConnectedSince).TotalSeconds)
+    }
+    $status = if ([string]::IsNullOrWhiteSpace($script:VpnStatusText)) { "No detectada" } else { $script:VpnStatusText }
+    $server = if ([string]::IsNullOrWhiteSpace($script:VpnServer)) { "no detectado" } else { $script:VpnServer }
+    $localIP = if ([string]::IsNullOrWhiteSpace($script:VpnLocalIP)) { "no detectada" } else { $script:VpnLocalIP }
+    $duration = Format-Duration -Seconds $durationSeconds
+    $script:VpnDetailsLabel.Text = "VPN: $status | Duración: $duration`r`nServidor: $server | IP local: $localIP"
+}
+
+function Update-GraphSummary {
+    if ($null -eq $script:GraphSummaryLabel) { return }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($script:InternetSampleValid) { [void]$parts.Add("Internet real ↓: $([math]::Round($script:InternetKBps, 1)) KB/s") }
+    if ($script:VpnSampleValid) {
+        $durationSeconds = [double]$script:VpnDurationSeconds
+        if ($script:VpnConnectedSince -ne ([DateTime]::MinValue)) {
+            $durationSeconds = [math]::Max($durationSeconds, ((Get-Date) - $script:VpnConnectedSince).TotalSeconds)
+        }
+        $duration = Format-Duration -Seconds $durationSeconds
+        [void]$parts.Add("VPN ↓: $([math]::Round($script:VpnRxKBps, 1)) KB/s | ↑: $([math]::Round($script:VpnTxKBps, 1)) KB/s | $duration")
+    }
+    if ($parts.Count -eq 0) { $script:GraphSummaryLabel.Text = "Esperando mediciones reales..." }
+    else { $script:GraphSummaryLabel.Text = ($parts -join " | ") }
+    Update-VpnDetailsUI
+}
+
+function Add-GraphSample {
+    param(
+        [double]$InternetKBps = 0.0, [double]$VpnRxKBps = 0.0, [double]$VpnTxKBps = 0.0,
+        [bool]$HasInternet = $false, [bool]$HasVpn = $false
+    )
+    $sample = [pscustomobject]@{
+        Timestamp = [DateTime]::UtcNow; InternetKBps = $InternetKBps
+        VpnRxKBps = $VpnRxKBps; VpnTxKBps = $VpnTxKBps
+        HasInternet = $HasInternet; HasVpn = $HasVpn
+    }
+    [void]$script:GraphSamples.Add($sample)
+    while ($script:GraphSamples.Count -gt 120) { $script:GraphSamples.RemoveAt(0) }
+    Update-GraphSummary
+    if ($null -ne $script:GraphPanel) { $script:GraphPanel.Invalidate() }
+}
+
+function Draw-Graph {
+    param([System.Drawing.Graphics]$Graphics, [System.Drawing.Rectangle]$Bounds)
+
+    $titleFont = [System.Drawing.Font]::new("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $smallFont = [System.Drawing.Font]::new("Segoe UI", 7.5, [System.Drawing.FontStyle]::Regular)
+    $titleBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(226, 232, 240))
+    $smallBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(148, 163, 184))
+    $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(51, 65, 85), 1)
+    try {
+        $Graphics.Clear([System.Drawing.Color]::FromArgb(10, 14, 23))
+        $Graphics.DrawString("Tráfico en tiempo real", $titleFont, $titleBrush, 10, 4)
+        $plotLeft = 46
+        $plotRight = [math]::Max($plotLeft + 20, $Bounds.Width - 10)
+        $plotTop = 28
+        $plotBottom = [math]::Max($plotTop + 20, $Bounds.Height - 42)
+        $plotWidth = $plotRight - $plotLeft
+        $plotHeight = $plotBottom - $plotTop
+        if ($plotWidth -lt 20 -or $plotHeight -lt 20) { return }
+
+        $maxValue = 10.0
+        foreach ($sample in $script:GraphSamples) {
+            if ($sample.HasInternet -and $sample.InternetKBps -gt $maxValue) { $maxValue = [double]$sample.InternetKBps }
+            if ($sample.HasVpn) {
+                if ($sample.VpnRxKBps -gt $maxValue) { $maxValue = [double]$sample.VpnRxKBps }
+                if ($sample.VpnTxKBps -gt $maxValue) { $maxValue = [double]$sample.VpnTxKBps }
+            }
+        }
+        $maxValue = [math]::Ceiling($maxValue / 10.0) * 10.0
+        for ($i = 0; $i -le 4; $i++) {
+            $y = $plotBottom - (($plotHeight * $i) / 4.0)
+            $Graphics.DrawLine($gridPen, $plotLeft, [float]$y, $plotRight, [float]$y)
+            $axisValue = [math]::Round(($maxValue * $i / 4.0), 1)
+            $Graphics.DrawString(("$axisValue KB/s"), $smallFont, $smallBrush, 2, [float]($y - 7))
+        }
+
+        $count = $script:GraphSamples.Count
+        if ($count -eq 0) {
+            $Graphics.DrawString("Esperando mediciones reales...", $smallFont, $smallBrush, $plotLeft + 8, ($plotTop + ($plotHeight / 2.0)))
+        }
+        else {
+            $denominator = [math]::Max(1, $count - 1)
+            $series = @(
+                @{ Name = "Internet"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238); Kind = "Internet" },
+                @{ Name = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153); Kind = "VpnRx" },
+                @{ Name = "VPN TX"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36); Kind = "VpnTx" }
+            )
+            foreach ($item in $series) {
+                $pen = [System.Drawing.Pen]::new($item.Color, 2)
+                $points = [System.Drawing.PointF[]]@()
+                try {
+                    for ($i = 0; $i -lt $count; $i++) {
+                        $sample = $script:GraphSamples[$i]
+                        $hasValue = $false
+                        $value = 0.0
+                        if ($item.Kind -eq "Internet") {
+                            $hasValue = [bool]$sample.HasInternet; $value = [double]$sample.InternetKBps
+                        }
+                        elseif ($item.Kind -eq "VpnRx") {
+                            $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnRxKBps
+                        }
+                        else {
+                            $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnTxKBps
+                        }
+                        if (-not $hasValue) { continue }
+                        $x = $plotLeft + (($i / $denominator) * $plotWidth)
+                        $y = $plotBottom - (($value / $maxValue) * $plotHeight)
+                        $points += [System.Drawing.PointF]::new([float]$x, [float]$y)
+                    }
+                    if ($points.Length -gt 1) { $Graphics.DrawLines($pen, $points) }
+                    elseif ($points.Length -eq 1) { $Graphics.FillEllipse([System.Drawing.Brushes]::White, $points[0].X - 2, $points[0].Y - 2, 4, 4) }
+                }
+                finally { $pen.Dispose() }
+            }
+        }
+
+        $legendY = $Bounds.Height - 22
+        $legendX = 10
+        $legends = @(
+            @{ Text = "Internet real"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238) },
+            @{ Text = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153) },
+            @{ Text = "VPN TX"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
+        )
+        foreach ($item in $legends) {
+            $legendPen = [System.Drawing.Pen]::new($item.Color, 3)
+            try { $Graphics.DrawLine($legendPen, $legendX, $legendY + 6, $legendX + 16, $legendY + 6) }
+            finally { $legendPen.Dispose() }
+            $Graphics.DrawString($item.Text, $smallFont, $smallBrush, $legendX + 20, $legendY)
+            $legendX += 105
+        }
+    }
+    finally {
+        $titleFont.Dispose(); $smallFont.Dispose(); $titleBrush.Dispose(); $smallBrush.Dispose(); $gridPen.Dispose()
+    }
+}
+
 function New-UILabel {
     param([string]$Text, [float]$Size = 9, [bool]$Bold = $false, [System.Drawing.Color]$Color)
     $style = if ($Bold) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }
@@ -1606,7 +2094,7 @@ function New-UIButton {
 function Update-ControlState {
     if ($null -eq $script:BtnConnect) { return }
     # Scan y Speed también usan WLAN/red; no deben solaparse con cambios de red.
-    $actionNames = @('Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Scan')
+    $actionNames = @('Auto', 'Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Scan')
     $actionBusy = @($script:BackgroundJobs.Values | Where-Object { $_.Name -in $actionNames -and $_.State -eq 'Running' }).Count -gt 0
     $speedRunning = @($script:BackgroundJobs.Values | Where-Object { $_.Name -eq 'Speed' -and $_.State -eq 'Running' }).Count -gt 0
 
@@ -1640,7 +2128,7 @@ function Stop-InternetMonitor {
         try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
         $script:BackgroundJobs.Remove('InternetMonitor')
     }
-    $script:InternetText = "Internet ↓: detenido"
+    $script:InternetText = "Internet real ↓: detenido"
     if ($wasMonitoring) { Write-Log "Monitor de Internet detenido." "INFO" }
     Update-SpeedUI
     Update-ControlState
@@ -1655,11 +2143,11 @@ function Start-InternetMonitor {
     $payload = @{ IntervalSeconds = 10 }
     if (Start-BackgroundTask -Name 'InternetMonitor' -Mode 'InternetMonitor' -Payload $payload) {
         $script:InternetMonitoring = $true
-        $script:InternetText = "Internet ↓: midiendo..."
-        Write-Log "Monitor de Internet iniciado (descarga estimada cada 10 s)." "CYAN"
+        $script:InternetText = "Internet real ↓: midiendo con Cloudflare/Cachefly..."
+        Write-Log "Monitor de Internet real iniciado (Cloudflare y Cachefly como alternativa)." "CYAN"
     }
     else {
-        $script:InternetText = "Internet ↓: no disponible"
+        $script:InternetText = "Internet real ↓: no disponible"
     }
     Update-SpeedUI
     Update-ControlState
@@ -1667,7 +2155,7 @@ function Start-InternetMonitor {
 
 function Test-CanStartAction {
     param([switch]$KeepInternetMonitor)
-    $actionNames = @('Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Scan')
+    $actionNames = @('Auto', 'Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Scan')
     $busy = @($script:BackgroundJobs.Values | Where-Object { $_.Name -in $actionNames -and $_.State -eq 'Running' }).Count -gt 0
     if ($busy) {
         Write-Log "Hay otra operación en curso. Espera a que termine antes de continuar." "WARN"
@@ -1697,7 +2185,7 @@ function Start-BackgroundTask {
 
     # Protección adicional: incluso una llamada directa no puede solapar
     # operaciones de red. Monitor queda excluido para seguir siendo reactivo.
-    $actionNames = @('Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Scan')
+    $actionNames = @('Auto', 'Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Scan')
     $busyJobs = @($script:BackgroundJobs.Values | Where-Object {
         $_.Name -ne $Name -and $_.Name -in $actionNames -and $_.State -eq 'Running'
     })
@@ -1719,9 +2207,18 @@ function Start-BackgroundTask {
         $json = ConvertTo-Json -InputObject $Payload -Depth 4 -Compress
         $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
         $payloadArgument = "base64:" + [System.Convert]::ToBase64String($payloadBytes)
-        # ArgumentList debe ser el último parámetro y pasar como arreglo explícito.
-        $jobArguments = @($Mode, $payloadArgument)
-        $job = Start-Job -Name $Name -FilePath $script:ScriptPath -ErrorAction Stop -ArgumentList $jobArguments
+        # No dependas de ArgumentList: en algunos PowerShell 5.1/7.x el payload
+        # puede llegar como {} al usar -FilePath. $using: transporta strings
+        # serializados y el worker recibe parámetros nombrados explícitos.
+        $jobPath = [string]$script:ScriptPath
+        $jobMode = [string]$Mode
+        $jobPayload = [string]$payloadArgument
+        $job = Start-Job -Name $Name -ErrorAction Stop -ScriptBlock {
+            $path = $using:jobPath
+            $mode = $using:jobMode
+            $payload = $using:jobPayload
+            & $path -Mode $mode -Payload $payload
+        }
         $script:BackgroundJobs[$Name] = $job
         return $true
     }
@@ -1731,26 +2228,68 @@ function Start-BackgroundTask {
     }
 }
 
+function Set-NetworkListItems {
+    param([object]$Networks, [string]$PreferredSSID)
+    if ($null -eq $script:ListNetworks) { return }
+    $script:ListNetworks.SelectedIndex = -1
+    $script:ListNetworks.BeginUpdate()
+    try {
+        $script:ListNetworks.Items.Clear()
+        foreach ($network in @($Networks)) {
+            if ($null -ne $network -and -not [string]::IsNullOrWhiteSpace([string]$network.SSID)) {
+                [void]$script:ListNetworks.Items.Add($network)
+            }
+        }
+    }
+    finally { $script:ListNetworks.EndUpdate() }
+
+    $selectedIndex = -1
+    if (-not [string]::IsNullOrWhiteSpace($PreferredSSID)) {
+        for ($i = 0; $i -lt $script:ListNetworks.Items.Count; $i++) {
+            if ([string]$script:ListNetworks.Items[$i].SSID -ceq $PreferredSSID) {
+                $selectedIndex = $i
+                break
+            }
+        }
+    }
+    if ($selectedIndex -lt 0 -and $script:ListNetworks.Items.Count -gt 0) { $selectedIndex = 0 }
+    $script:ListNetworks.SelectedIndex = $selectedIndex
+}
+
 function Handle-BackgroundResult {
     param([object]$Result)
     if ($null -eq $Result) { return }
 
-    if ($Result.Kind -eq "Log") {
-        Write-Log -Message $Result.Message -Level $Result.Level
+    $resultKind = [string](Get-PayloadValue -Payload $Result -Name 'Kind')
+    if ([string]::IsNullOrWhiteSpace($resultKind)) {
+        Write-Log "La tarea devolvió una salida no reconocida: $Result" "WARN"
+        return
+    }
+    if ($resultKind -eq "Log") {
+        Write-Log -Message ([string](Get-PayloadValue -Payload $Result -Name 'Message')) -Level ([string](Get-PayloadValue -Payload $Result -Name 'Level'))
         return
     }
 
-    if ($Result.Kind -eq "Internet") {
+    if ($resultKind -eq "Internet") {
         if (-not $script:InternetMonitoring) { return }
         $internetMbps = [double](Get-PayloadValue -Payload $Result -Name 'Mbps')
         $internetBytes = [long](Get-PayloadValue -Payload $Result -Name 'Bytes')
         $internetSeconds = [double](Get-PayloadValue -Payload $Result -Name 'Seconds')
-        if ($Result.Success -and $internetMbps -gt 0 -and $internetBytes -gt 0 -and $internetSeconds -gt 0) {
-            $script:InternetText = "Internet ↓: $internetMbps Mbps (estimado)"
+        $internetKBps = [double](Get-PayloadValue -Payload $Result -Name 'KilobytesPerSecond')
+        $internetSource = [string](Get-PayloadValue -Payload $Result -Name 'Source')
+        if ([string]::IsNullOrWhiteSpace($internetSource)) { $internetSource = "Cloudflare/Cachefly" }
+        if ($internetKBps -le 0 -and $internetMbps -gt 0) { $internetKBps = ($internetMbps * 1000.0 / 8.0) / 1024.0 }
+        $validInternet = ($Result.Success -and $internetMbps -gt 0 -and $internetBytes -gt 0 -and $internetSeconds -gt 0 -and $internetKBps -gt 0)
+        if ($validInternet) {
+            $script:InternetKBps = $internetKBps
+            $script:InternetSampleValid = $true
+            $script:InternetText = "Internet real ↓: $([math]::Round($internetKBps, 1)) KB/s ($internetMbps Mbps) | $internetSource"
         }
         else {
-            $script:InternetText = "Internet ↓: error; reintentando"
+            $script:InternetSampleValid = $false
+            $script:InternetText = "Internet real ↓: error; reintentando con la fuente alternativa"
         }
+        Add-GraphSample -InternetKBps $script:InternetKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $script:InternetSampleValid -HasVpn $script:VpnSampleValid
         if ($Result.Log -and -not [string]::IsNullOrWhiteSpace($Result.Message)) {
             Write-Log -Message $Result.Message -Level $Result.Level
         }
@@ -1758,15 +2297,35 @@ function Handle-BackgroundResult {
         return
     }
 
-    if ($Result.Kind -eq "Monitor") {
+    if ($resultKind -eq "Monitor") {
         if (-not $script:Monitoring) { return }
-        $script:LinkText = "Enlace: $([math]::Round([double]$Result.LinkMbps, 0)) Mbps"
-        $script:RxText = "RX: $([math]::Round([double]$Result.RxMbps, 2)) Mbps"
-        $script:TxText = "TX: $([math]::Round([double]$Result.TxMbps, 2)) Mbps"
+        $script:LinkText = "Wi-Fi nominal: $([math]::Round([double]$Result.LinkMbps, 0)) Mbps"
+        $script:RxText = "Wi-Fi RX: $([math]::Round([double]$Result.RxMbps, 2)) Mbps"
+        $script:TxText = "Wi-Fi TX: $([math]::Round([double]$Result.TxMbps, 2)) Mbps"
+        $vpnUp = [bool](Get-PayloadValue -Payload $Result -Name 'VpnUp')
+        $script:VpnStatusText = [string](Get-PayloadValue -Payload $Result -Name 'Vpn')
+        $script:VpnServer = [string](Get-PayloadValue -Payload $Result -Name 'VpnServer')
+        $script:VpnLocalIP = [string](Get-PayloadValue -Payload $Result -Name 'VpnLocalIP')
+        $vpnDuration = [double](Get-PayloadValue -Payload $Result -Name 'VpnDurationSeconds')
+        $script:VpnSampleValid = $vpnUp
+        if ($vpnUp) {
+            $script:VpnRxKBps = [double](Get-PayloadValue -Payload $Result -Name 'VpnRxKBps')
+            $script:VpnTxKBps = [double](Get-PayloadValue -Payload $Result -Name 'VpnTxKBps')
+            $script:VpnDurationSeconds = $vpnDuration
+            $script:VpnConnectedSince = (Get-Date).AddSeconds(-$vpnDuration)
+        }
+        else {
+            $script:VpnRxKBps = 0.0; $script:VpnTxKBps = 0.0
+            $script:VpnDurationSeconds = 0.0
+            $script:VpnConnectedSince = [DateTime]::MinValue
+            $script:VpnServer = ""; $script:VpnLocalIP = ""
+        }
+        Add-GraphSample -InternetKBps $script:InternetKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $script:InternetSampleValid -HasVpn $vpnUp
         Update-SpeedUI
 
         $mainColor = [System.Drawing.Color]::FromArgb(52, 211, 153)
-        $mainText = "$($script:IcoDot) CONECTADO Y PROTEGIDO: $($Result.SSID)"
+        if ($vpnUp) { $mainText = "$($script:IcoDot) CONECTADO Y VPN ACTIVA: $($Result.SSID)" }
+        else { $mainText = "$($script:IcoDot) CONECTADO Y VIGILADO: $($Result.SSID)" }
         if ($Result.State -eq "Connecting") {
             $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
             $mainText = "$($script:IcoDot) RECONECTANDO A: $($script:TargetSSID)"
@@ -1779,14 +2338,55 @@ function Handle-BackgroundResult {
             $mainColor = [System.Drawing.Color]::FromArgb(251, 191, 36)
             $mainText = "$($script:IcoDot) ENLACE NO ESTABLE"
         }
-        $subText = "Señal: $($Result.Signal)% | IP: $($Result.IPv4) | GW: $($Result.Gateway) | VPN: $($Result.Vpn)"
+        $subText = "Señal: $($Result.Signal)% | IP: $($Result.IPv4) | GW: $($Result.Gateway) | VPN: $($script:VpnStatusText)"
+        if (-not [string]::IsNullOrWhiteSpace($script:VpnServer)) { $subText += " | Servidor: $($script:VpnServer)" }
         Update-StatusUI -MainText $mainText -MainColor $mainColor -SubText $subText
         if ($Result.Log -and -not [string]::IsNullOrWhiteSpace($Result.Message)) { Write-Log -Message $Result.Message -Level $Result.Level }
         return
     }
 
-    if ($Result.Kind -ne "Result") { return }
+    if ($resultKind -ne "Result") { return }
     $action = [string]$Result.Action
+
+    if ($action -eq "Auto") {
+        $data = $Result.Data
+        if ($null -ne $data -and $null -ne $data.Networks) {
+            $preferredSSID = [string](Get-PayloadValue -Payload $data -Name 'SSID')
+            Set-NetworkListItems -Networks $data.Networks -PreferredSSID $preferredSSID
+        }
+        if (-not $Result.Success) {
+            $script:AutoPendingStart = $false
+            $script:AutoCompleted = $true
+            Update-StatusUI -MainText "$($script:IcoX) ERROR EN CONFIGURACIÓN AUTOMÁTICA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $Result.Message
+            Write-Log -Message $Result.Message -Level "ERROR"
+            Update-ControlState
+            return
+        }
+
+        $script:TargetSSID = [string]$data.SSID
+        $script:TargetProfile = [string]$data.ProfileName
+        $script:AdapterName = [string]$data.AdapterName
+        $script:AutoPendingStart = $true
+        $script:AutoCompleted = $true
+        $lockApplied = [bool](Get-PayloadValue -Payload $data -Name 'LockApplied')
+        $optimizationError = [string]$data.OptimizationError
+        if (-not $lockApplied) {
+            Update-StatusUI -MainText "$($script:IcoOk) CONECTADO; BLOQUEO PARCIAL: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "Revisa el bloqueo; la vigilancia e Internet se iniciarán"
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($optimizationError)) {
+            Update-StatusUI -MainText "$($script:IcoOk) CONECTADO; OPTIMIZACIÓN PENDIENTE: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(251, 191, 36)) -SubText "La vigilancia e Internet se iniciarán; revisa la optimización"
+        }
+        else {
+            Update-StatusUI -MainText "$($script:IcoOk) CONECTADO Y OPTIMIZADO: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText "Iniciando vigilancia y medición real de Internet"
+        }
+        $autoLogLevel = if (-not $lockApplied -or -not [string]::IsNullOrWhiteSpace($optimizationError)) { "WARN" } else { "SUCCESS" }
+        Write-Log -Message $Result.Message -Level $autoLogLevel
+        if ($null -ne $data.Optimization -and -not [string]::IsNullOrWhiteSpace([string]$data.Optimization.BackupPath)) {
+            $script:HasBackup = $true
+        }
+        Update-ControlState
+        return
+    }
 
     if (-not $Result.Success) {
         Write-Log -Message $Result.Message -Level "ERROR"
@@ -1796,12 +2396,12 @@ function Handle-BackgroundResult {
         }
         elseif ($action -eq "InternetMonitor") {
             $script:InternetMonitoring = $false
-            $script:InternetText = "Internet ↓: error"
+            $script:InternetText = "Internet real ↓: error"
             Update-SpeedUI
         }
         elseif ($action -eq "Speed") {
-            $script:SpeedTestText = "Test: error; inténtalo de nuevo"
-            $script:InternetText = "Internet ↓: error"
+            $script:SpeedTestText = "Prueba: error; inténtalo de nuevo"
+            $script:InternetText = "Internet real ↓: error"
             Update-SpeedUI
         }
         else {
@@ -1816,7 +2416,7 @@ function Handle-BackgroundResult {
         $script:AdapterName = [string]$data.AdapterName
         $script:AdapterDescription = [string]$data.AdapterDescription
         if (-not [string]::IsNullOrWhiteSpace($data.LinkSpeed)) {
-            $script:LinkText = "Enlace: $($data.LinkSpeed)"
+            $script:LinkText = "Wi-Fi nominal: $($data.LinkSpeed)"
             Update-SpeedUI
         }
         $script:OSInfo = $data.OS
@@ -1912,15 +2512,24 @@ function Handle-BackgroundResult {
         $speedMbps = [double](Get-PayloadValue -Payload $Result.Data -Name 'Mbps')
         $speedBytes = [long](Get-PayloadValue -Payload $Result.Data -Name 'Bytes')
         $speedSeconds = [double](Get-PayloadValue -Payload $Result.Data -Name 'Seconds')
-        if ($speedMbps -le 0 -or $speedBytes -le 0 -or $speedSeconds -le 0) {
-            $script:SpeedTestText = "Test: resultado no válido"
-            $script:InternetText = "Internet ↓: resultado no válido"
+        $speedKBps = [double](Get-PayloadValue -Payload $Result.Data -Name 'KilobytesPerSecond')
+        $speedSource = [string](Get-PayloadValue -Payload $Result.Data -Name 'Source')
+        if ([string]::IsNullOrWhiteSpace($speedSource)) { $speedSource = "Cloudflare/Cachefly" }
+        if ($speedKBps -le 0 -and $speedMbps -gt 0) { $speedKBps = ($speedMbps * 1000.0 / 8.0) / 1024.0 }
+        if ($speedMbps -le 0 -or $speedBytes -le 0 -or $speedSeconds -le 0 -or $speedKBps -le 0) {
+            $script:SpeedTestText = "Prueba: resultado no válido"
+            $script:InternetText = "Internet real ↓: resultado no válido"
+            $script:InternetSampleValid = $false
+            Add-GraphSample -InternetKBps 0 -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $false -HasVpn $script:VpnSampleValid
             Update-SpeedUI
             Write-Log "La medición no contiene bytes, tiempo y velocidad válidos; se descarta." "ERROR"
         }
         else {
-            $script:SpeedTestText = "Test: $speedMbps Mbps | $speedBytes bytes"
-            $script:InternetText = "Internet ↓: $speedMbps Mbps (estimado)"
+            $script:InternetKBps = $speedKBps
+            $script:InternetSampleValid = $true
+            $script:SpeedTestText = "Prueba: $speedMbps Mbps | $speedSource"
+            $script:InternetText = "Internet real ↓: $([math]::Round($speedKBps, 1)) KB/s ($speedMbps Mbps) | $speedSource"
+            Add-GraphSample -InternetKBps $speedKBps -VpnRxKBps $script:VpnRxKBps -VpnTxKBps $script:VpnTxKBps -HasInternet $true -HasVpn $script:VpnSampleValid
             Update-SpeedUI
             $speedUrl = [string](Get-PayloadValue -Payload $Result.Data -Name 'Url')
             Write-Log -Message "$($Result.Message) Origen: $speedUrl" "SUCCESS"
@@ -1951,20 +2560,57 @@ function Check-BackgroundJobs {
         if ($job.State -in @('Completed', 'Failed', 'Stopped', 'Disconnected')) {
             if ($name -eq 'InternetMonitor') {
                 $script:InternetMonitoring = $false
-                if ($job.State -eq 'Failed') { $script:InternetText = "Internet ↓: error" }
-                else { $script:InternetText = "Internet ↓: detenido" }
+                if ($job.State -eq 'Failed') { $script:InternetText = "Internet real ↓: error" }
+                else { $script:InternetText = "Internet real ↓: detenido" }
                 Write-Log "El monitor de Internet terminó." "WARN"
                 Update-SpeedUI
             }
             if ($name -eq 'Monitor' -and $script:Monitoring) {
                 $script:Monitoring = $false
+                $script:VpnSampleValid = $false
+                $script:VpnStatusText = "Vigilancia detenida"
+                $script:VpnDurationSeconds = 0.0
+                $script:VpnConnectedSince = [DateTime]::MinValue
+                $script:VpnServer = ""; $script:VpnLocalIP = ""
                 Write-Log "El trabajo de vigilancia terminó; la vigilancia está detenida." "WARN"
                 Update-StatusUI -MainText "$($script:IcoDot) VIGILANCIA DETENIDA" -MainColor ([System.Drawing.Color]::FromArgb(156, 163, 175)) -SubText "Pulsa Iniciar Vigilancia para reanudar"
+            }
+            if ($name -eq 'Auto' -and $job.State -in @('Failed', 'Stopped', 'Disconnected')) {
+                $script:AutoPendingStart = $false
+                $script:AutoCompleted = $true
+                Update-StatusUI -MainText "$($script:IcoX) ERROR EN CONFIGURACIÓN AUTOMÁTICA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "El proceso terminó sin un resultado válido; revisa el registro"
             }
             if ($job.State -eq 'Failed') { Write-Log "La tarea '$name' falló en el proceso de segundo plano." "ERROR" }
             try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
             $script:BackgroundJobs.Remove($name)
+            if ($name -eq 'Auto') {
+                if ($script:AutoPendingStart -and $job.State -eq 'Completed') {
+                    $script:AutoPendingStart = $false
+                    # El worker Auto ya terminó; ahora los monitores pueden
+                    # coexistir sin solaparse con la conexión u optimización.
+                    Start-Monitoring
+                    Start-InternetMonitor
+                }
+                else { $script:AutoPendingStart = $false }
+            }
         }
+    }
+    Update-GraphSummary
+    if ($null -ne $script:GraphPanel) { $script:GraphPanel.Invalidate() }
+    Update-ControlState
+}
+
+function Start-AutoWorkflow {
+    if ($script:AutoStarted) { return }
+    $script:AutoStarted = $true
+    $script:AutoPendingStart = $false
+    Update-StatusUI -MainText "$($script:IcoDot) CONFIGURACIÓN AUTOMÁTICA EN CURSO" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Buscando la mejor red visible con perfil guardado"
+    if (Start-BackgroundTask -Name 'Auto' -Mode 'Auto' -Payload @{}) {
+        Write-Log "Escaneo, selección, conexión y optimización automáticos iniciados." "CYAN"
+    }
+    else {
+        $script:AutoStarted = $false
+        Update-StatusUI -MainText "$($script:IcoX) NO SE PUDO INICIAR EL PROCESO AUTOMÁTICO" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText "Revisa el registro"
     }
     Update-ControlState
 }
@@ -1980,6 +2626,12 @@ function Refresh-NetworkList {
 function Stop-Monitoring {
     $script:Monitoring = $false
     $script:MonitorState = "Idle"
+    $script:VpnSampleValid = $false
+    $script:VpnStatusText = "Vigilancia detenida"
+    $script:VpnDurationSeconds = 0.0
+    $script:VpnConnectedSince = [DateTime]::MinValue
+    $script:VpnServer = ""; $script:VpnLocalIP = ""
+    Update-GraphSummary
     if ($script:BackgroundJobs.ContainsKey('Monitor')) {
         $job = $script:BackgroundJobs['Monitor']
         if ($null -ne $job -and $job.State -eq 'Running') {
@@ -2008,7 +2660,7 @@ function Start-Monitoring {
         $script:Monitoring = $true
         $script:MonitorState = "Monitor"
         Write-Log "Vigilancia iniciada para '$($script:TargetSSID)'." "SUCCESS"
-        Update-StatusUI -MainText "$($script:IcoDot) VIGILANDO: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Monitoreo en segundo plano; VPN-safe"
+        Update-StatusUI -MainText "$($script:IcoDot) VIGILANDO: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(34, 211, 238)) -SubText "Recuperación automática; no hay garantía de conexión permanente"
     }
     Update-ControlState
 }
@@ -2031,8 +2683,8 @@ $root.ColumnCount = 1
 $root.RowCount = 5
 $root.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 72)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 380)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 48)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 370)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 72)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 64)))
 $form.Controls.Add($root)
@@ -2049,7 +2701,7 @@ $headerPanel.Controls.Add($accentBar)
 $lblTitle = New-UILabel -Text "WI-FI LOCK & VPN SHIELD v4.0" -Size 14 -Bold $true -Color ([System.Drawing.Color]::FromArgb(34, 211, 238))
 $lblTitle.Location = New-Object System.Drawing.Point(20, 10)
 $headerPanel.Controls.Add($lblTitle)
-$lblSub = New-UILabel -Text "Bloqueo por SSID + MT7921 equilibrado + VPN-safe + descarga Internet estimada" -Size 9 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$lblSub = New-UILabel -Text "Selección automática + optimización + vigilancia VPN + gráficos de Internet real" -Size 9 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $lblSub.Location = New-Object System.Drawing.Point(22, 42)
 $headerPanel.Controls.Add($lblSub)
 
@@ -2065,11 +2717,12 @@ $root.Controls.Add($main, 0, 1)
 $netCard = New-Object System.Windows.Forms.TableLayoutPanel
 $netCard.Dock = 'Fill'
 $netCard.ColumnCount = 1
-$netCard.RowCount = 3
+$netCard.RowCount = 4
 $netCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
 $netCard.Margin = New-Object System.Windows.Forms.Padding(0)
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 150)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 40)))
 $main.Controls.Add($netCard, 0, 0)
 $lblNetHeader = New-UILabel -Text "REDES WI-FI VISIBLES" -Size 8.5 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
@@ -2086,17 +2739,46 @@ $script:ListNetworks.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
 $script:ListNetworks.ItemHeight = 30
 $script:ListNetworks.IntegralHeight = $false
 $netCard.Controls.Add($script:ListNetworks, 0, 1)
+$graphCard = New-Object System.Windows.Forms.TableLayoutPanel
+$graphCard.Dock = 'Fill'
+$graphCard.ColumnCount = 1
+$graphCard.RowCount = 3
+$graphCard.Margin = New-Object System.Windows.Forms.Padding(0)
+[void]$graphCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$graphCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 20)))
+[void]$graphCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 34)))
+$netCard.Controls.Add($graphCard, 0, 2)
+$script:GraphPanel = New-Object System.Windows.Forms.Panel
+$script:GraphPanel.Dock = 'Fill'
+$script:GraphPanel.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
+$script:GraphPanel.Margin = New-Object System.Windows.Forms.Padding(5, 0, 5, 0)
+$script:GraphPanel.Add_Paint({
+    param($sender, $e)
+    Draw-Graph -Graphics $e.Graphics -Bounds $sender.ClientRectangle
+})
+$graphCard.Controls.Add($script:GraphPanel, 0, 0)
+$script:GraphSummaryLabel = New-UILabel -Text "Esperando mediciones reales..." -Size 7.5 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$script:GraphSummaryLabel.Dock = 'Fill'
+$script:GraphSummaryLabel.AutoSize = $false
+$script:GraphSummaryLabel.TextAlign = 'MiddleLeft'
+$graphCard.Controls.Add($script:GraphSummaryLabel, 0, 1)
+$script:VpnDetailsLabel = New-UILabel -Text "VPN: No detectada | Duración: 00:00:00`r`nServidor: no detectado | IP local: no detectada" -Size 7.5 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$script:VpnDetailsLabel.Dock = 'Fill'
+$script:VpnDetailsLabel.AutoSize = $false
+$script:VpnDetailsLabel.TextAlign = 'MiddleLeft'
+$graphCard.Controls.Add($script:VpnDetailsLabel, 0, 2)
+
 $script:BtnRefresh = New-UIButton -Text "$($script:IcoRefresh) Refrescar redes" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(56, 189, 248)) -Height 32
-$netCard.Controls.Add($script:BtnRefresh, 0, 2)
+$netCard.Controls.Add($script:BtnRefresh, 0, 3)
 
 $ctrlCard = New-Object System.Windows.Forms.TableLayoutPanel
 $ctrlCard.Dock = 'Fill'
 $ctrlCard.Margin = New-Object System.Windows.Forms.Padding(0)
 $ctrlCard.AutoScroll = $true
 $ctrlCard.ColumnCount = 1
-$ctrlCard.RowCount = 9
+$ctrlCard.RowCount = 8
 $ctrlCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
-$ctrlHeights = @(28, 38, 38, 36, 38, 34, 66, 38, 30)
+$ctrlHeights = @(28, 38, 38, 36, 38, 34, 58, 38)
 for ($i = 0; $i -lt $ctrlHeights.Count; $i++) {
     $rowHeight = $ctrlHeights[$i]
     [void]$ctrlCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, $rowHeight)))
@@ -2130,10 +2812,11 @@ $ctrlCard.Controls.Add($secondaryActions, 0, 3)
 
 $startStop = New-Object System.Windows.Forms.TableLayoutPanel
 $startStop.Dock = 'Fill'
-$startStop.ColumnCount = 2
+$startStop.ColumnCount = 3
 $startStop.RowCount = 1
-[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 60)))
-[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 40)))
+[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 20)))
+[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 30)))
 $script:BtnStart = New-UIButton -Text "$($script:IcoPlay) Iniciar vigilancia" -BackColor ([System.Drawing.Color]::FromArgb(6, 182, 212)) -ForeColor ([System.Drawing.Color]::Black) -Height 32 -FontSize 8.5
 $script:BtnStart.Enabled = $false
 $startStop.Controls.Add($script:BtnStart, 0, 0)
@@ -2159,7 +2842,7 @@ $speedButtons.RowCount = 1
 [void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
 [void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 20)))
 [void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
-$script:BtnSpeed = New-UIButton -Text "Medir Cloudflare" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$script:BtnSpeed = New-UIButton -Text "Medir Internet" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
 $speedButtons.Controls.Add($script:BtnSpeed, 0, 0)
 $script:BtnSpeedCancel = New-UIButton -Text "Cancelar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
 $script:BtnSpeedCancel.Enabled = $false
@@ -2168,19 +2851,21 @@ $script:BtnInternet = New-UIButton -Text "Internet en vivo" -BackColor ([System.
 $speedButtons.Controls.Add($script:BtnInternet, 2, 0)
 $ctrlCard.Controls.Add($speedButtons, 0, 7)
 $script:ChkAutoVPN = New-Object System.Windows.Forms.CheckBox
-$script:ChkAutoVPN.Text = "Recuperar OpenVPN si la VPN se cae"
+$script:ChkAutoVPN.Text = "Auto-VPN"
 $script:ChkAutoVPN.Checked = $true
 $script:ChkAutoVPN.Dock = 'Fill'
 $script:ChkAutoVPN.AutoSize = $false
 $script:ChkAutoVPN.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$ctrlCard.Controls.Add($script:ChkAutoVPN, 0, 8)
+$script:ChkAutoVPN.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$startStop.Controls.Add($script:ChkAutoVPN, 2, 0)
 Update-SpeedUI
+Update-GraphSummary
 
 $logBar = New-Object System.Windows.Forms.FlowLayoutPanel
 $logBar.Dock = 'Fill'
 $logBar.FlowDirection = 'LeftToRight'
-$logBar.WrapContents = $false
-$logBar.AutoScroll = $true
+$logBar.WrapContents = $true
+$logBar.AutoScroll = $false
 $logBar.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
 $logBar.Padding = New-Object System.Windows.Forms.Padding(6, 5, 6, 3)
 $root.Controls.Add($logBar, 0, 2)
@@ -2200,12 +2885,12 @@ $btnClearLog = New-UIButton -Text "$($script:IcoX) Limpiar" -BackColor ([System.
 $btnClearLog.Width = 90
 $btnClearLog.Dock = 'None'
 $logBar.Controls.Add($btnClearLog)
-$btnFast = New-UIButton -Text "Fast.com" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$btnFast.Width = 100
+$btnFast = New-UIButton -Text "Fast.com (navegador)" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$btnFast.Width = 150
 $btnFast.Dock = 'None'
 $logBar.Controls.Add($btnFast)
-$btnCloudflare = New-UIButton -Text "Cloudflare" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
-$btnCloudflare.Width = 110
+$btnCloudflare = New-UIButton -Text "Cloudflare (navegador)" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$btnCloudflare.Width = 170
 $btnCloudflare.Dock = 'None'
 $logBar.Controls.Add($btnCloudflare)
 $script:ChkAutoScroll = New-Object System.Windows.Forms.CheckBox
@@ -2228,16 +2913,17 @@ $script:LogBox.Font = New-Object System.Drawing.Font("Consolas", 9.5)
 $script:LogBox.ReadOnly = $true
 $script:LogBox.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $script:LogBox.WordWrap = $true
+$script:LogBox.DetectUrls = $false
 $logContainer.Controls.Add($script:LogBox)
 
 $footerPanel = New-Object System.Windows.Forms.Panel
 $footerPanel.Dock = 'Fill'
 $footerPanel.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $root.Controls.Add($footerPanel, 0, 4)
-$script:StatusLabel = New-UILabel -Text "$($script:IcoDot) ESPERANDO SELECCIÓN DE RED" -Size 9 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$script:StatusLabel = New-UILabel -Text "$($script:IcoDot) INICIANDO CONFIGURACIÓN AUTOMÁTICA" -Size 9 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $script:StatusLabel.Location = New-Object System.Drawing.Point(14, 6)
 $footerPanel.Controls.Add($script:StatusLabel)
-$script:SubStatusLabel = New-UILabel -Text "1) Refresca  2) Selecciona  3) Conecta y bloquea  4) Optimiza  5) Vigila" -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(100, 116, 139))
+$script:SubStatusLabel = New-UILabel -Text "Automático: escanea → red con perfil → conecta → optimiza → vigila y mide Internet" -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(100, 116, 139))
 $script:SubStatusLabel.Location = New-Object System.Drawing.Point(14, 32)
 $footerPanel.Controls.Add($script:SubStatusLabel)
 
@@ -2348,8 +3034,8 @@ $script:BtnSpeed.Add_Click({
         if ($null -ne $job -and $job.State -eq 'Running') { return }
     }
     if (-not (Test-CanStartAction)) { return }
-    $script:SpeedTestText = "Test: descargando 4 MiB..."
-    $script:InternetText = "Internet ↓: midiendo..."
+    $script:SpeedTestText = "Prueba: descargando 4 MiB..."
+    $script:InternetText = "Internet real ↓: midiendo..."
     Update-SpeedUI
     if (Start-BackgroundTask -Name 'Speed' -Mode 'Speed' -Payload @{}) {
         Write-Log "Medición automática con Cloudflare iniciada en segundo plano." "CYAN"
@@ -2363,7 +3049,7 @@ $script:BtnSpeedCancel.Add_Click({
             try { Stop-Job -Job $job -ErrorAction SilentlyContinue } catch { }
             try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
             $script:BackgroundJobs.Remove('Speed')
-            $script:SpeedTestText = "Test: cancelada"
+            $script:SpeedTestText = "Prueba: cancelada"
             Write-Log "Medición de velocidad cancelada." "WARN"
             Update-SpeedUI
         }
@@ -2428,8 +3114,8 @@ $btnClearLog.Add_Click({
 })
 $btnFast.Add_Click({
     try {
-        # Fast.com no publica una Endpoint estable para PowerShell; se abre su
-        # prueba oficial en el navegador. "Medir Cloudflare" usa su endpoint.
+        # Fast.com no publica un endpoint estable para PowerShell; se abre su
+        # prueba oficial en el navegador. "Medir Internet" usa Cloudflare/Cachefly.
         $null = Start-Process -FilePath 'https://fast.com/es/#'
         Write-Log "Fast.com abierto en el navegador para realizar la prueba." "INFO"
     }
@@ -2463,7 +3149,7 @@ $form.Add_FormClosing({
 $form.Add_Shown({
     Write-Log "=== WI-FI LOCK & VPN SHIELD v4.0 INICIADO ===" "CYAN"
     Write-Log "Los escaneos y cambios se ejecutan en segundo plano; no uses Application.DoEvents." "INFO"
-    Refresh-NetworkList
+    Start-AutoWorkflow
 })
 
 $script:UiTimer = New-Object System.Windows.Forms.Timer

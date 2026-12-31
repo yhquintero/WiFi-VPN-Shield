@@ -10,8 +10,9 @@
     plan de energía de máximo rendimiento, TCP/QoS y KeepAlive para VPN. Crea una copia de
     seguridad en %LOCALAPPDATA%\WiFi-VPN-Shield antes de modificar valores y permite restaurarla.
 
-    La medición de velocidad descarga aproximadamente 4 MiB y calcula Mbps; es una estimación
-    de extremo a extremo, no una garantía del plan contratado ni una prueba de laboratorio.
+    La medición manual descarga aproximadamente 4 MiB y calcula Mbps. El monitor Internet
+    en vivo repite muestras de descarga cada 10 segundos y se muestra por separado del Wi-Fi.
+    Ambas son estimaciones de extremo a extremo, no garantías del plan contratado.
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\WiFi-VPN-Shield-v4.ps1
 #>
@@ -1017,20 +1018,36 @@ function Invoke-Diagnostic {
 }
 
 function Invoke-SpeedTest {
+    param(
+        [int]$Bytes = 4194304,
+        [int]$TimeoutSeconds = 45,
+        [int]$MinimumBytes = 1048576,
+        [int]$MaxBytes = 16777216,
+        [string[]]$Urls = $null,
+        [switch]$Quiet
+    )
+
+    if ($Bytes -lt 1) { $Bytes = 4194304 }
+    if ($TimeoutSeconds -lt 1) { $TimeoutSeconds = 45 }
+    if ($MinimumBytes -lt 1) { $MinimumBytes = 1 }
+    if ($MaxBytes -lt $Bytes) { $MaxBytes = $Bytes }
+    if ($null -eq $Urls -or $Urls.Count -eq 0) {
+        $Urls = @(
+            "https://speed.cloudflare.com/__down?bytes=$Bytes",
+            'https://cachefly.cachefly.net/10mb.test'
+        )
+    }
+
     Add-Type -AssemblyName System.Net.Http
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-    $urls = @(
-        'https://speed.cloudflare.com/__down?bytes=4194304',
-        'https://cachefly.cachefly.net/10mb.test'
-    )
     $client = $null
     $lastError = ""
     try {
         $handler = New-Object System.Net.Http.HttpClientHandler
         $client = [System.Net.Http.HttpClient]::new($handler)
-        $client.Timeout = [TimeSpan]::FromSeconds(45)
-        $client.MaxResponseContentBufferSize = 16777216
-        foreach ($url in $urls) {
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+        $client.MaxResponseContentBufferSize = $MaxBytes
+        foreach ($url in $Urls) {
             $response = $null
             try {
                 $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1050,7 +1067,7 @@ function Invoke-SpeedTest {
                 if ($null -ne $expectedBytes -and $expectedBytes.HasValue -and $expectedBytes.Value -gt 0 -and $total -ne $expectedBytes.Value) {
                     throw "Descarga incompleta: se recibieron $total de $($expectedBytes.Value) bytes."
                 }
-                if ($total -lt 1048576) {
+                if ($total -lt $MinimumBytes) {
                     throw "Respuesta demasiado pequeña ($total bytes); no es una medición válida."
                 }
                 if ($elapsedSeconds -le 0) { throw "Tiempo de medición no válido." }
@@ -1059,7 +1076,9 @@ function Invoke-SpeedTest {
                 $megabytes = ([double]$total / 1048576.0) / $elapsedSeconds
                 $roundedMbps = [math]::Round($mbps, 2)
                 if ($roundedMbps -le 0) { throw "Velocidad calculada no válida ($roundedMbps Mbps)." }
-                Write-WorkerLog "Descarga '$url': $total bytes en $([math]::Round($elapsedSeconds, 3)) s = $roundedMbps Mbps." "INFO"
+                if (-not $Quiet) {
+                    Write-WorkerLog "Descarga '$url': $total bytes en $([math]::Round($elapsedSeconds, 3)) s = $roundedMbps Mbps." "INFO"
+                }
                 return [pscustomobject]@{
                     Success = $true; Url = $url; Bytes = $total; Seconds = $elapsedSeconds
                     Mbps = $roundedMbps; MegabytesPerSecond = [math]::Round($megabytes, 2)
@@ -1077,6 +1096,46 @@ function Invoke-SpeedTest {
     }
     finally {
         if ($null -ne $client) { $client.Dispose() }
+    }
+}
+
+function Start-InternetMonitorWorker {
+    param([int]$IntervalSeconds = 10)
+
+    if ($IntervalSeconds -lt 5) { $IntervalSeconds = 5 }
+    $sampleBytes = 1048576
+    $sampleUrl = "https://speed.cloudflare.com/__down?bytes=$sampleBytes"
+    $lastErrorLog = [DateTime]::MinValue
+    Write-WorkerLog "Monitor de Internet iniciado: descarga estimada cada $IntervalSeconds segundos." "CYAN"
+
+    while ($true) {
+        $sample = $null
+        try {
+            $sample = Invoke-SpeedTest -Bytes $sampleBytes -TimeoutSeconds 20 -MinimumBytes 262144 -MaxBytes 2097152 -Urls @($sampleUrl) -Quiet
+        }
+        catch {
+            $sample = [pscustomobject]@{ Success = $false; Message = $_.Exception.Message }
+        }
+
+        if ($null -ne $sample -and $sample.Success) {
+            Queue-WorkerEvent -Event ([pscustomobject]@{
+                Kind = "Internet"; Action = "InternetMonitor"; Success = $true
+                Mbps = [double]($sample.Mbps); Bytes = [long]($sample.Bytes); Seconds = [double]($sample.Seconds)
+                Url = [string]$sample.Url; Log = $false; Level = "INFO"; Message = [string]$sample.Message
+            })
+        }
+        else {
+            $message = if ($null -ne $sample) { [string]$sample.Message } else { "No se pudo iniciar la medición." }
+            $logError = ((Get-Date) - $lastErrorLog).TotalSeconds -ge 60
+            if ($logError) { $lastErrorLog = Get-Date }
+            Queue-WorkerEvent -Event ([pscustomobject]@{
+                Kind = "Internet"; Action = "InternetMonitor"; Success = $false
+                Mbps = 0.0; Bytes = 0; Seconds = 0.0; Url = $sampleUrl
+                Log = $logError; Level = "WARN"; Message = $message
+            })
+        }
+        Flush-WorkerEvents
+        Start-Sleep -Seconds $IntervalSeconds
     }
 }
 
@@ -1325,6 +1384,11 @@ if ($Mode -ne "UI") {
                 Flush-WorkerEvents
                 Write-WorkerResult -Action "Speed" -Success $result.Success -Message $result.Message -Data $result
             }
+            "InternetMonitor" {
+                $intervalSeconds = [int](Get-PayloadValue -Payload $payload -Name 'IntervalSeconds')
+                if ($intervalSeconds -lt 1) { $intervalSeconds = 10 }
+                Start-InternetMonitorWorker -IntervalSeconds $intervalSeconds
+            }
             "Monitor" {
                 $ssid = [string](Get-PayloadValue -Payload $payload -Name 'SSID')
                 $profileName = [string](Get-PayloadValue -Payload $payload -Name 'ProfileName')
@@ -1391,6 +1455,7 @@ $script:BtnRestore = $null
 $script:BtnDeep = $null
 $script:BtnSpeed = $null
 $script:BtnSpeedCancel = $null
+$script:BtnInternet = $null
 $script:BtnRefresh = $null
 $script:BtnDiag = $null
 $script:ChkAutoScroll = $null
@@ -1398,6 +1463,8 @@ $script:ChkAutoVPN = $null
 $script:LinkText = "Enlace: --"
 $script:RxText = "RX: --"
 $script:TxText = "TX: --"
+$script:InternetMonitoring = $false
+$script:InternetText = "Internet ↓: sin medir"
 $script:SpeedTestText = "Test: sin medir"
 
 function Write-Log {
@@ -1439,7 +1506,7 @@ function Update-StatusUI {
 
 function Update-SpeedUI {
     if ($null -ne $script:SpeedLabel) {
-        $script:SpeedLabel.Text = "$($script:LinkText) | $($script:RxText) | $($script:TxText)`r`n$($script:SpeedTestText)"
+        $script:SpeedLabel.Text = "$($script:LinkText) | $($script:RxText) | $($script:TxText)`r`n$($script:InternetText)`r`n$($script:SpeedTestText)"
     }
 }
 
@@ -1489,14 +1556,59 @@ function Update-ControlState {
     $script:BtnStop.Enabled = $script:Monitoring
     $script:BtnSpeed.Enabled = -not $actionBusy
     $script:BtnSpeedCancel.Enabled = $speedRunning
+    if ($null -ne $script:BtnInternet) {
+        $script:BtnInternet.Enabled = ($script:InternetMonitoring -or -not $actionBusy)
+        if ($script:InternetMonitoring) { $script:BtnInternet.Text = "Detener Internet" }
+        else { $script:BtnInternet.Text = "Internet en vivo" }
+    }
+}
+
+function Stop-InternetMonitor {
+    $wasMonitoring = $script:InternetMonitoring
+    $script:InternetMonitoring = $false
+    if ($script:BackgroundJobs.ContainsKey('InternetMonitor')) {
+        $job = $script:BackgroundJobs['InternetMonitor']
+        if ($null -ne $job -and $job.State -eq 'Running') {
+            try { Stop-Job -Job $job -ErrorAction SilentlyContinue } catch { }
+        }
+        try { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch { }
+        $script:BackgroundJobs.Remove('InternetMonitor')
+    }
+    $script:InternetText = "Internet ↓: detenido"
+    if ($wasMonitoring) { Write-Log "Monitor de Internet detenido." "INFO" }
+    Update-SpeedUI
+    Update-ControlState
+}
+
+function Start-InternetMonitor {
+    if ($script:InternetMonitoring) { return }
+    # Si el job existe pero el estado visual quedó desactualizado, limpiarlo antes
+    # de intentar crear uno nuevo; así el botón nunca queda bloqueado.
+    if ($script:BackgroundJobs.ContainsKey('InternetMonitor')) { Stop-InternetMonitor }
+    if (-not (Test-CanStartAction -KeepInternetMonitor)) { return }
+    $payload = @{ IntervalSeconds = 10 }
+    if (Start-BackgroundTask -Name 'InternetMonitor' -Mode 'InternetMonitor' -Payload $payload) {
+        $script:InternetMonitoring = $true
+        $script:InternetText = "Internet ↓: midiendo..."
+        Write-Log "Monitor de Internet iniciado (descarga estimada cada 10 s)." "CYAN"
+    }
+    else {
+        $script:InternetText = "Internet ↓: no disponible"
+    }
+    Update-SpeedUI
+    Update-ControlState
 }
 
 function Test-CanStartAction {
+    param([switch]$KeepInternetMonitor)
     $actionNames = @('Connect', 'Optimize', 'Restore', 'DeepRepair', 'Disconnect', 'Diagnostic', 'Speed', 'Scan')
     $busy = @($script:BackgroundJobs.Values | Where-Object { $_.Name -in $actionNames -and $_.State -eq 'Running' }).Count -gt 0
     if ($busy) {
         Write-Log "Hay otra operación en curso. Espera a que termine antes de continuar." "WARN"
         return $false
+    }
+    if (-not $KeepInternetMonitor -and ($script:InternetMonitoring -or $script:BackgroundJobs.ContainsKey('InternetMonitor'))) {
+        Stop-InternetMonitor
     }
     return $true
 }
@@ -1528,6 +1640,15 @@ function Start-BackgroundTask {
         return $false
     }
 
+    $internetJob = $null
+    if ($script:BackgroundJobs.ContainsKey('InternetMonitor')) {
+        $internetJob = $script:BackgroundJobs['InternetMonitor']
+    }
+    if ($null -ne $internetJob -and $internetJob.State -eq 'Running' -and $Name -ne 'InternetMonitor' -and $Name -ne 'Monitor') {
+        Write-Log "Detén el monitor de Internet antes de iniciar '$Name'." "WARN"
+        return $false
+    }
+
     try {
         $json = ConvertTo-Json -InputObject $Payload -Depth 4 -Compress
         $payloadBytes = [System.Text.Encoding]::UTF8.GetBytes($json)
@@ -1550,6 +1671,24 @@ function Handle-BackgroundResult {
 
     if ($Result.Kind -eq "Log") {
         Write-Log -Message $Result.Message -Level $Result.Level
+        return
+    }
+
+    if ($Result.Kind -eq "Internet") {
+        if (-not $script:InternetMonitoring) { return }
+        $internetMbps = [double](Get-PayloadValue -Payload $Result -Name 'Mbps')
+        $internetBytes = [long](Get-PayloadValue -Payload $Result -Name 'Bytes')
+        $internetSeconds = [double](Get-PayloadValue -Payload $Result -Name 'Seconds')
+        if ($Result.Success -and $internetMbps -gt 0 -and $internetBytes -gt 0 -and $internetSeconds -gt 0) {
+            $script:InternetText = "Internet ↓: $internetMbps Mbps (estimado)"
+        }
+        else {
+            $script:InternetText = "Internet ↓: error; reintentando"
+        }
+        if ($Result.Log -and -not [string]::IsNullOrWhiteSpace($Result.Message)) {
+            Write-Log -Message $Result.Message -Level $Result.Level
+        }
+        Update-SpeedUI
         return
     }
 
@@ -1589,8 +1728,14 @@ function Handle-BackgroundResult {
             $script:Monitoring = $false
             Update-StatusUI -MainText "$($script:IcoX) ERROR EN VIGILANCIA" -MainColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -SubText $Result.Message
         }
+        elseif ($action -eq "InternetMonitor") {
+            $script:InternetMonitoring = $false
+            $script:InternetText = "Internet ↓: error"
+            Update-SpeedUI
+        }
         elseif ($action -eq "Speed") {
             $script:SpeedTestText = "Test: error; inténtalo de nuevo"
+            $script:InternetText = "Internet ↓: error"
             Update-SpeedUI
         }
         else {
@@ -1697,11 +1842,13 @@ function Handle-BackgroundResult {
         $speedSeconds = [double](Get-PayloadValue -Payload $Result.Data -Name 'Seconds')
         if ($speedMbps -le 0 -or $speedBytes -le 0 -or $speedSeconds -le 0) {
             $script:SpeedTestText = "Test: resultado no válido"
+            $script:InternetText = "Internet ↓: resultado no válido"
             Update-SpeedUI
             Write-Log "La medición no contiene bytes, tiempo y velocidad válidos; se descarta." "ERROR"
         }
         else {
             $script:SpeedTestText = "Test: $speedMbps Mbps | $speedBytes bytes"
+            $script:InternetText = "Internet ↓: $speedMbps Mbps (estimado)"
             Update-SpeedUI
             $speedUrl = [string](Get-PayloadValue -Payload $Result.Data -Name 'Url')
             Write-Log -Message "$($Result.Message) Origen: $speedUrl" "SUCCESS"
@@ -1730,6 +1877,13 @@ function Check-BackgroundJobs {
         catch { Write-Log "Error al leer la tarea '$name': $($_.Exception.Message)" "WARN" }
 
         if ($job.State -in @('Completed', 'Failed', 'Stopped', 'Disconnected')) {
+            if ($name -eq 'InternetMonitor') {
+                $script:InternetMonitoring = $false
+                if ($job.State -eq 'Failed') { $script:InternetText = "Internet ↓: error" }
+                else { $script:InternetText = "Internet ↓: detenido" }
+                Write-Log "El monitor de Internet terminó." "WARN"
+                Update-SpeedUI
+            }
             if ($name -eq 'Monitor' -and $script:Monitoring) {
                 $script:Monitoring = $false
                 Write-Log "El trabajo de vigilancia terminó; la vigilancia está detenida." "WARN"
@@ -1773,7 +1927,7 @@ function Start-Monitoring {
         return
     }
     if ($script:Monitoring) { return }
-    if (-not (Test-CanStartAction)) { return }
+    if (-not (Test-CanStartAction -KeepInternetMonitor)) { return }
     $payload = @{
         SSID = $script:TargetSSID; ProfileName = $script:TargetProfile
         AdapterName = $script:AdapterName; AutoVPN = $script:ChkAutoVPN.Checked
@@ -1804,11 +1958,11 @@ $root.Dock = 'Fill'
 $root.ColumnCount = 1
 $root.RowCount = 5
 $root.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
-$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 72)))
-$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 350)))
-$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 44)))
-$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 72)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 350)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 44)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
 $form.Controls.Add($root)
 
 $headerPanel = New-Object System.Windows.Forms.Panel
@@ -1823,7 +1977,7 @@ $headerPanel.Controls.Add($accentBar)
 $lblTitle = New-UILabel -Text "WI-FI LOCK & VPN SHIELD v4.0" -Size 14 -Bold $true -Color ([System.Drawing.Color]::FromArgb(34, 211, 238))
 $lblTitle.Location = New-Object System.Drawing.Point(20, 10)
 $headerPanel.Controls.Add($lblTitle)
-$lblSub = New-UILabel -Text "Bloqueo por SSID + MT7921 equilibrado + VPN-safe + medición real" -Size 9 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$lblSub = New-UILabel -Text "Bloqueo por SSID + MT7921 equilibrado + VPN-safe + descarga Internet estimada" -Size 9 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $lblSub.Location = New-Object System.Drawing.Point(22, 42)
 $headerPanel.Controls.Add($lblSub)
 
@@ -1832,8 +1986,8 @@ $main.Dock = 'Fill'
 $main.ColumnCount = 2
 $main.RowCount = 1
 $main.Padding = New-Object System.Windows.Forms.Padding(10)
-$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 55)))
-$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
+[void]$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 55)))
+[void]$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
 $root.Controls.Add($main, 0, 1)
 
 $netCard = New-Object System.Windows.Forms.TableLayoutPanel
@@ -1841,9 +1995,9 @@ $netCard.Dock = 'Fill'
 $netCard.ColumnCount = 1
 $netCard.RowCount = 3
 $netCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
-$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
-$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 40)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 40)))
 $main.Controls.Add($netCard, 0, 0)
 $lblNetHeader = New-UILabel -Text "REDES WI-FI VISIBLES" -Size 8.5 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
 $lblNetHeader.Dock = 'Fill'
@@ -1867,10 +2021,10 @@ $ctrlCard.Dock = 'Fill'
 $ctrlCard.ColumnCount = 1
 $ctrlCard.RowCount = 10
 $ctrlCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
-$ctrlHeights = @(26, 34, 34, 30, 30, 34, 30, 42, 32, 24)
+$ctrlHeights = @(26, 34, 34, 30, 30, 34, 30, 58, 32, 24)
 for ($i = 0; $i -lt $ctrlHeights.Count; $i++) {
     $rowHeight = $ctrlHeights[$i]
-    $ctrlCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, $rowHeight)))
+    [void]$ctrlCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, $rowHeight)))
 }
 $main.Controls.Add($ctrlCard, 1, 0)
 $lblCtrlHeader = New-UILabel -Text "CONTROL Y OPTIMIZACIÓN" -Size 8.5 -Bold $true -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
@@ -1892,8 +2046,8 @@ $startStop = New-Object System.Windows.Forms.TableLayoutPanel
 $startStop.Dock = 'Fill'
 $startStop.ColumnCount = 2
 $startStop.RowCount = 1
-$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 60)))
-$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 40)))
+[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 60)))
+[void]$startStop.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 40)))
 $script:BtnStart = New-UIButton -Text "$($script:IcoPlay) Iniciar vigilancia" -BackColor ([System.Drawing.Color]::FromArgb(6, 182, 212)) -ForeColor ([System.Drawing.Color]::Black) -Height 32 -FontSize 8.5
 $script:BtnStart.Enabled = $false
 $startStop.Controls.Add($script:BtnStart, 0, 0)
@@ -1914,15 +2068,18 @@ $ctrlCard.Controls.Add($script:SpeedLabel, 0, 7)
 
 $speedButtons = New-Object System.Windows.Forms.TableLayoutPanel
 $speedButtons.Dock = 'Fill'
-$speedButtons.ColumnCount = 2
+$speedButtons.ColumnCount = 3
 $speedButtons.RowCount = 1
-$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 65)))
-$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
-$script:BtnSpeed = New-UIButton -Text "Medir velocidad de descarga" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+[void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
+[void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 20)))
+[void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
+$script:BtnSpeed = New-UIButton -Text "Medir descarga" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
 $speedButtons.Controls.Add($script:BtnSpeed, 0, 0)
 $script:BtnSpeedCancel = New-UIButton -Text "Cancelar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
 $script:BtnSpeedCancel.Enabled = $false
 $speedButtons.Controls.Add($script:BtnSpeedCancel, 1, 0)
+$script:BtnInternet = New-UIButton -Text "Internet en vivo" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8
+$speedButtons.Controls.Add($script:BtnInternet, 2, 0)
 $ctrlCard.Controls.Add($speedButtons, 0, 8)
 $script:ChkAutoVPN = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoVPN.Text = "Recuperar OpenVPN si la VPN se cae"
@@ -2098,6 +2255,7 @@ $script:BtnSpeed.Add_Click({
     }
     if (-not (Test-CanStartAction)) { return }
     $script:SpeedTestText = "Test: descargando 4 MiB..."
+    $script:InternetText = "Internet ↓: midiendo..."
     Update-SpeedUI
     if (Start-BackgroundTask -Name 'Speed' -Mode 'Speed' -Payload @{}) {
         Write-Log "Medición de descarga iniciada en segundo plano." "CYAN"
@@ -2117,6 +2275,12 @@ $script:BtnSpeedCancel.Add_Click({
         }
     }
     Update-ControlState
+})
+$script:BtnInternet.Add_Click({
+    if ($script:InternetMonitoring -or $script:BackgroundJobs.ContainsKey('InternetMonitor')) {
+        Stop-InternetMonitor
+    }
+    else { Start-InternetMonitor }
 })
 $script:BtnDiag.Add_Click({
     if (-not (Test-CanStartAction)) { return }

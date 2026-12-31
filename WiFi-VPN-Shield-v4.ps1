@@ -13,6 +13,7 @@
     La medición manual descarga aproximadamente 4 MiB y calcula Mbps. El monitor Internet
     en vivo repite muestras de descarga cada 10 segundos y se muestra por separado del Wi-Fi.
     Ambas son estimaciones de extremo a extremo, no garantías del plan contratado.
+    El botón Fast.com abre la prueba oficial en el navegador; la medición automática usa Cloudflare.
 .EXAMPLE
     powershell.exe -ExecutionPolicy Bypass -File .\WiFi-VPN-Shield-v4.ps1
 #>
@@ -195,7 +196,7 @@ function Get-CurrentWiFiInfo {
     }
 
     # La comparación debe estar anclada: "disconnected" no debe contar como connected.
-    $info.Connected = ($info.State -match '^(?:conectado|conectada|connected)$') -and (-not [string]::IsNullOrWhiteSpace($info.SSID))
+    $info.Connected = ($info.State -match '^(?:conectado|conectada|connected)\b') -and (-not [string]::IsNullOrWhiteSpace($info.SSID))
 
     $wifiAdapter = $null
     try { $wifiAdapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue } catch { }
@@ -321,15 +322,34 @@ function Find-WiFiProfile {
 
     $profiles = New-Object System.Collections.Generic.List[string]
     foreach ($line in ($raw -split "`r?`n")) {
-        # No usar un regex genérico "': ...'": capturaría nombres de interfaz u otras líneas.
-        if ($line -match '^\s*(?:Perfil|Profile)\s*:\s*(.+?)\s*$') {
-            $profile = $matches[1].Trim()
-            if ($profile -ne "" -and -not $profiles.Contains($profile)) { [void]$profiles.Add($profile) }
-        }
+        # Windows en español suele imprimir "Perfil de usuario : nombre"; en
+        # inglés puede imprimir "All User Profile : nombre" o "User Profile : nombre".
+        # Se valida la etiqueta completa para no confundirla con otras líneas.
+        $parts = @($line -split ':', 2)
+        if ($parts.Count -ne 2) { continue }
+        $label = $parts[0].Trim()
+        if ($label -notmatch '(?i)(?:^|\s)(?:perfil|profile)(?:\s+de\s+usuario)?$') { continue }
+        $profile = $parts[1].Trim()
+        if ($profile -ne "" -and -not $profiles.Contains($profile)) { [void]$profiles.Add($profile) }
     }
 
+    if ($profiles.Count -eq 0) {
+        Write-WorkerLog "No se reconoció ningún perfil en la salida de 'netsh wlan show profiles'." "WARN"
+    }
     foreach ($profile in $profiles) {
         if ($profile -eq $SSID) { return $profile }
+    }
+
+    # Si el SSID coincide con el nombre del perfil, esta consulta directa también
+    # funciona cuando netsh cambia el formato de la lista de perfiles.
+    $directProfile = & netsh wlan show profile name="$SSID" 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0) {
+        foreach ($line in ($directProfile -split "`r?`n")) {
+            if ($line -match '^\s*SSID\s*:\s*(.+)$') {
+                if ($matches[1].Trim() -ceq $SSID) { return $SSID }
+                break
+            }
+        }
     }
 
     # Un perfil puede tener otro nombre que el SSID. En ese caso se inspecciona en worker.
@@ -393,10 +413,34 @@ function Connect-ToTarget {
         return [pscustomobject]@{ Success = $false; ProfileName = $null; LockApplied = $false; Current = $null; Message = "No hay adaptador Wi-Fi." }
     }
 
-    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = Find-WiFiProfile -SSID $SSID }
-    if ([string]::IsNullOrWhiteSpace($ProfileName)) {
-        Write-WorkerLog "No existe un perfil guardado para '$SSID'. Conéctate una vez desde Windows y repite el proceso." "ERROR"
-        return [pscustomobject]@{ Success = $false; ProfileName = $null; LockApplied = $false; Current = $null; Message = "Perfil no encontrado." }
+    $profileFound = $false
+    if (-not [string]::IsNullOrWhiteSpace($ProfileName)) { $profileFound = $true }
+    else {
+        try { $ProfileName = Find-WiFiProfile -SSID $SSID }
+        catch {
+            Write-WorkerLog "No se pudo consultar los perfiles Wi-Fi: $($_.Exception.Message)" "WARN"
+            $ProfileName = $null
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ProfileName)) { $profileFound = $true }
+    }
+
+    $beforeConnect = Get-CurrentWiFiInfo -AdapterName $AdapterName
+    # Si ya hay una conexión válida al SSID seleccionado, no es necesario
+    # desconectarla ni solicitar nuevamente las credenciales a Windows.
+    if ($null -ne $beforeConnect -and $beforeConnect.Connected -and $beforeConnect.SSID -ceq $SSID -and $beforeConnect.LinkHealthy) {
+        $lockApplied = $false
+        if ($profileFound) { $lockApplied = Set-ProfileLock -ProfileName $ProfileName -AdapterName $AdapterName }
+        else { Write-WorkerLog "Ya conectado a '$SSID', pero no se encontró un perfil para configurarlo." "WARN" }
+        $message = if ($lockApplied) { "Ya conectado y bloqueo aplicado." } else { "Ya conectado; revisa los parámetros de bloqueo o el perfil." }
+        $logLevel = if ($lockApplied) { "SUCCESS" } else { "WARN" }
+        Write-WorkerLog $message $logLevel
+        return [pscustomobject]@{ Success = $true; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $beforeConnect; Message = $message }
+    }
+
+    if (-not $profileFound) {
+        $message = "No existe un perfil guardado para '$SSID'. Conéctate una vez desde Windows con sus credenciales y repite el proceso."
+        Write-WorkerLog $message "ERROR"
+        return [pscustomobject]@{ Success = $false; ProfileName = $null; LockApplied = $false; Current = $beforeConnect; Message = $message }
     }
 
     $lockApplied = Set-ProfileLock -ProfileName $ProfileName -AdapterName $AdapterName
@@ -404,13 +448,12 @@ function Connect-ToTarget {
         Write-WorkerLog "Perfil '$ProfileName' bloqueado: autoSwitch=no, conexión automática, MAC fija, costo unrestricted y prioridad 1." "SUCCESS"
     }
     else {
-        Write-WorkerLog "El perfil está conectado, pero algunos parámetros de bloqueo no se pudieron aplicar." "WARN"
+        Write-WorkerLog "El perfil existe, pero algunos parámetros de bloqueo no se pudieron aplicar." "WARN"
     }
 
     $autoOutput = & netsh wlan set autoconfig enabled=yes interface="$AdapterName" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-WorkerLog "No se pudo habilitar WLAN AutoConfig: $($autoOutput -join ' ')" "WARN" }
 
-    $beforeConnect = Get-CurrentWiFiInfo -AdapterName $AdapterName
     if ($null -ne $beforeConnect -and $beforeConnect.Connected -and $beforeConnect.SSID -cne $SSID) {
         $disconnectOutput = & netsh wlan disconnect 2>&1
         if ($LASTEXITCODE -ne 0) { Write-WorkerLog "No se pudo desconectar la red anterior: $($disconnectOutput -join ' ')" "WARN" }
@@ -427,8 +470,10 @@ function Connect-ToTarget {
         $current = Get-CurrentWiFiInfo -AdapterName $AdapterName
         if ($current.Connected -and $current.SSID -ceq $SSID -and $current.LinkHealthy) {
             if (-not $lockApplied) { $lockApplied = Set-ProfileLock -ProfileName $ProfileName -AdapterName $AdapterName }
-            Write-WorkerLog "Conectado a '$SSID' con IP $($current.IPv4) y gateway $($current.Gateway)." "SUCCESS"
-            return [pscustomobject]@{ Success = $true; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current; Message = "Conexión y bloqueo completados." }
+            $message = if ($lockApplied) { "Conexión y bloqueo completados." } else { "Conexión completada; revisa los parámetros de bloqueo." }
+            $logLevel = if ($lockApplied) { "SUCCESS" } else { "WARN" }
+            Write-WorkerLog "Conectado a '$SSID' con IP $($current.IPv4) y gateway $($current.Gateway). $message" $logLevel
+            return [pscustomobject]@{ Success = $true; ProfileName = $ProfileName; LockApplied = $lockApplied; Current = $current; Message = $message }
         }
         Start-Sleep -Milliseconds 500
     }
@@ -616,14 +661,20 @@ function Get-PowerPlanSnapshot {
     $ac = $null
     $dc = $null
     foreach ($line in ($queryRaw -split "`r?`n")) {
-        if ($line -match '(?i)\bAC\b.*:\s*(0x[0-9a-fA-F]+|\d+)\s*$') {
-            $acText = $matches[1]
-            $ac = if ($acText -match '(?i)^0x') { [Convert]::ToInt32($acText.Substring(2), 16) } else { [int]$acText }
+        $parts = @($line -split ':', 2)
+        if ($parts.Count -ne 2) { continue }
+        $label = $parts[0].Trim()
+        $valueText = $parts[1].Trim()
+        $valueMatch = [regex]::Match($valueText, '^(0x[0-9a-fA-F]+|\d+)$', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $valueMatch.Success) { continue }
+        $value = if ($valueMatch.Groups[1].Value -match '(?i)^0x') {
+            [Convert]::ToInt32($valueMatch.Groups[1].Value.Substring(2), 16)
         }
-        elseif ($line -match '(?i)\bDC\b.*:\s*(0x[0-9a-fA-F]+|\d+)\s*$') {
-            $dcText = $matches[1]
-            $dc = if ($dcText -match '(?i)^0x') { [Convert]::ToInt32($dcText.Substring(2), 16) } else { [int]$dcText }
-        }
+        else { [int]$valueMatch.Groups[1].Value }
+        # powercfg puede traducir las etiquetas; se admiten AC/DC y sus
+        # equivalentes en español sin depender de la frase completa.
+        if ($label -match '(?i)(?:\bAC\b|corriente\s+alterna)') { $ac = $value }
+        elseif ($label -match '(?i)(?:\bDC\b|corriente\s+continua)') { $dc = $value }
     }
     if ($null -eq $ac -or $null -eq $dc) {
         Write-WorkerLog "No se pudieron interpretar los valores AC/DC de powercfg. Salida: $($queryRaw.Trim())" "WARN"
@@ -777,7 +828,7 @@ function Invoke-Optimization {
     }
 
     $changeCount = $advanced.Count + $registryPlans.Count + $tcpPlan.Count
-    if ($null -ne $powerPlan) { $changeCount++ }
+    if ($null -ne $powerPlan -and ($powerPlan.Ac -ne 0 -or $powerPlan.Dc -ne 0)) { $changeCount++ }
     if ($null -ne $servicePlan) { $changeCount++ }
     if ($changeCount -eq 0) {
         Write-WorkerLog "Los ajustes equilibrados ya están aplicados; no fue necesario modificar nada." "INFO"
@@ -837,7 +888,7 @@ function Invoke-Optimization {
         }
     }
 
-    if ($null -ne $powerPlan) {
+    if ($null -ne $powerPlan -and ($powerPlan.Ac -ne 0 -or $powerPlan.Dc -ne 0)) {
         try {
             & powercfg /setacvalueindex SCHEME_CURRENT $powerPlan.SubGroup $powerPlan.Setting 0 2>&1 | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "powercfg AC devolvió $LASTEXITCODE" }
@@ -1050,6 +1101,14 @@ function Invoke-SpeedTest {
         foreach ($url in $Urls) {
             $response = $null
             try {
+                # Cloudflare puede responder 403 a clientes sin cabeceras de
+                # navegador. Se usan valores estándar, sin ocultar errores HTTP.
+                $client.DefaultRequestHeaders.Referrer = $null
+                [void]$client.DefaultRequestHeaders.UserAgent.Clear()
+                [void]$client.DefaultRequestHeaders.UserAgent.ParseAdd('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36')
+                if ($url -like 'https://speed.cloudflare.com/*') {
+                    $client.DefaultRequestHeaders.Referrer = [System.Uri]'https://speed.cloudflare.com/'
+                }
                 $watch = [System.Diagnostics.Stopwatch]::StartNew()
                 $response = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
                 if (-not $response.IsSuccessStatusCode) {
@@ -1057,13 +1116,20 @@ function Invoke-SpeedTest {
                     continue
                 }
                 if ($null -eq $response.Content) { throw "La respuesta HTTP no contiene cuerpo." }
+                $expectedBytes = $response.Content.Headers.ContentLength
+                if ($null -ne $expectedBytes -and $expectedBytes.HasValue -and $expectedBytes.Value -lt $MinimumBytes) {
+                    throw "Respuesta demasiado pequeña (${expectedBytes.Value} bytes); no es una medición válida."
+                }
+                $contentType = if ($null -ne $response.Content.Headers.ContentType) { [string]$response.Content.Headers.ContentType } else { "" }
+                if ($contentType -match 'text/html|application/json') {
+                    throw "La respuesta HTTP no es un archivo de prueba ($contentType)."
+                }
 
                 # Bufferizar el cuerpo evita lecturas vacías con streams en PowerShell 5.1.
                 $body = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
                 $watch.Stop()
                 $total = [long]($body.Length)
                 $elapsedSeconds = [double]($watch.Elapsed.TotalSeconds)
-                $expectedBytes = $response.Content.Headers.ContentLength
                 if ($null -ne $expectedBytes -and $expectedBytes.HasValue -and $expectedBytes.Value -gt 0 -and $total -ne $expectedBytes.Value) {
                     throw "Descarga incompleta: se recibieron $total de $($expectedBytes.Value) bytes."
                 }
@@ -1086,7 +1152,7 @@ function Invoke-SpeedTest {
                 }
             }
             catch {
-                $lastError = $_.Exception.Message
+                $lastError = "$url -> $($_.Exception.Message)"
             }
             finally {
                 if ($null -ne $response) { $response.Dispose() }
@@ -1797,9 +1863,15 @@ function Handle-BackgroundResult {
         if ($null -ne $current -and -not [string]::IsNullOrWhiteSpace($current.SSID)) { $script:TargetSSID = [string]$current.SSID }
         if ($null -ne $current -and -not [string]::IsNullOrWhiteSpace($current.Adapter)) { $script:AdapterName = [string]$current.Adapter }
         $subText = "Señal: $($current.Signal)% | IP: $($current.IPv4) | GW: $($current.Gateway)"
-        if (-not $Result.Data.LockApplied) { $subText += " | Bloqueo parcial; revisa el registro" }
-        Update-StatusUI -MainText "$($script:IcoOk) CONECTADO Y BLOQUEADO: $($script:TargetSSID)" -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText $subText
-        Write-Log -Message $Result.Message -Level "SUCCESS"
+        $mainText = "$($script:IcoOk) CONECTADO Y BLOQUEADO: $($script:TargetSSID)"
+        if (-not $Result.Data.LockApplied) {
+            $mainText = "$($script:IcoOk) CONECTADO; BLOQUEO PARCIAL: $($script:TargetSSID)"
+            $subText += " | Bloqueo parcial; revisa el registro"
+        }
+        if ([string]::IsNullOrWhiteSpace($script:TargetProfile)) { $subText += " | Sin perfil para vigilancia" }
+        Update-StatusUI -MainText $mainText -MainColor ([System.Drawing.Color]::FromArgb(52, 211, 153)) -SubText $subText
+        $logLevel = if ($Result.Data.LockApplied) { "SUCCESS" } else { "WARN" }
+        Write-Log -Message $Result.Message -Level $logLevel
     }
     elseif ($action -eq "Optimize") {
         if (-not [string]::IsNullOrWhiteSpace($Result.Data.BackupPath)) { $script:HasBackup = $true }
@@ -1946,8 +2018,8 @@ function Start-Monitoring {
 # ============================================================================
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Wi-Fi Lock & VPN Shield v4.0 - Windows 11"
-$form.Size = New-Object System.Drawing.Size(1120, 860)
-$form.MinimumSize = New-Object System.Drawing.Size(980, 760)
+$form.Size = New-Object System.Drawing.Size(1200, 820)
+$form.MinimumSize = New-Object System.Drawing.Size(1024, 760)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(243, 244, 246)
@@ -1959,10 +2031,10 @@ $root.ColumnCount = 1
 $root.RowCount = 5
 $root.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 72)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 350)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 44)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 380)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 48)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 64)))
 $form.Controls.Add($root)
 
 $headerPanel = New-Object System.Windows.Forms.Panel
@@ -1985,7 +2057,7 @@ $main = New-Object System.Windows.Forms.TableLayoutPanel
 $main.Dock = 'Fill'
 $main.ColumnCount = 2
 $main.RowCount = 1
-$main.Padding = New-Object System.Windows.Forms.Padding(10)
+$main.Padding = New-Object System.Windows.Forms.Padding(8)
 [void]$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 55)))
 [void]$main.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
 $root.Controls.Add($main, 0, 1)
@@ -1995,6 +2067,7 @@ $netCard.Dock = 'Fill'
 $netCard.ColumnCount = 1
 $netCard.RowCount = 3
 $netCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
+$netCard.Margin = New-Object System.Windows.Forms.Padding(0)
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$netCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 40)))
@@ -2018,10 +2091,12 @@ $netCard.Controls.Add($script:BtnRefresh, 0, 2)
 
 $ctrlCard = New-Object System.Windows.Forms.TableLayoutPanel
 $ctrlCard.Dock = 'Fill'
+$ctrlCard.Margin = New-Object System.Windows.Forms.Padding(0)
+$ctrlCard.AutoScroll = $true
 $ctrlCard.ColumnCount = 1
-$ctrlCard.RowCount = 10
+$ctrlCard.RowCount = 9
 $ctrlCard.BackColor = [System.Drawing.Color]::FromArgb(17, 24, 39)
-$ctrlHeights = @(26, 34, 34, 30, 30, 34, 30, 58, 32, 24)
+$ctrlHeights = @(28, 38, 38, 36, 38, 34, 66, 38, 30)
 for ($i = 0; $i -lt $ctrlHeights.Count; $i++) {
     $rowHeight = $ctrlHeights[$i]
     [void]$ctrlCard.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, $rowHeight)))
@@ -2036,11 +2111,22 @@ $script:BtnConnect = New-UIButton -Text "$($script:IcoOk) Conectar y Bloquear re
 $ctrlCard.Controls.Add($script:BtnConnect, 0, 1)
 $script:BtnOptimize = New-UIButton -Text "$($script:IcoGear) Optimización equilibrada (MT7921/TCP)" -BackColor ([System.Drawing.Color]::FromArgb(245, 158, 11)) -ForeColor ([System.Drawing.Color]::Black) -Height 32 -FontSize 8.5
 $ctrlCard.Controls.Add($script:BtnOptimize, 0, 2)
-$script:BtnRestore = New-UIButton -Text "$($script:IcoSave) Restaurar copia de seguridad" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 28 -FontSize 8.5
+
+# Restaurar y Reparación comparten una fila para que ninguna acción quede
+# fuera del panel visible al reducir la ventana.
+$secondaryActions = New-Object System.Windows.Forms.TableLayoutPanel
+$secondaryActions.Dock = 'Fill'
+$secondaryActions.Margin = New-Object System.Windows.Forms.Padding(0)
+$secondaryActions.ColumnCount = 2
+$secondaryActions.RowCount = 1
+[void]$secondaryActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+[void]$secondaryActions.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 50)))
+$script:BtnRestore = New-UIButton -Text "$($script:IcoSave) Restaurar copia" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 28 -FontSize 8.5
 $script:BtnRestore.Enabled = $false
-$ctrlCard.Controls.Add($script:BtnRestore, 0, 3)
-$script:BtnDeep = New-UIButton -Text "$($script:IcoBolt) Reparación profunda de red" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 28 -FontSize 8.5
-$ctrlCard.Controls.Add($script:BtnDeep, 0, 4)
+$secondaryActions.Controls.Add($script:BtnRestore, 0, 0)
+$script:BtnDeep = New-UIButton -Text "$($script:IcoBolt) Reparación profunda" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::FromArgb(226, 232, 240)) -Height 28 -FontSize 8.5
+$secondaryActions.Controls.Add($script:BtnDeep, 1, 0)
+$ctrlCard.Controls.Add($secondaryActions, 0, 3)
 
 $startStop = New-Object System.Windows.Forms.TableLayoutPanel
 $startStop.Dock = 'Fill'
@@ -2054,17 +2140,17 @@ $startStop.Controls.Add($script:BtnStart, 0, 0)
 $script:BtnStop = New-UIButton -Text "$($script:IcoStop) Detener" -BackColor ([System.Drawing.Color]::FromArgb(239, 68, 68)) -ForeColor ([System.Drawing.Color]::White) -Height 32 -FontSize 8.5
 $script:BtnStop.Enabled = $false
 $startStop.Controls.Add($script:BtnStop, 1, 0)
-$ctrlCard.Controls.Add($startStop, 0, 5)
+$ctrlCard.Controls.Add($startStop, 0, 4)
 
 $script:BtnDisconnect = New-UIButton -Text "$($script:IcoX) Desconectar y liberar" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor ([System.Drawing.Color]::FromArgb(248, 113, 113)) -Height 28 -FontSize 8.5
-$ctrlCard.Controls.Add($script:BtnDisconnect, 0, 6)
+$ctrlCard.Controls.Add($script:BtnDisconnect, 0, 5)
 $script:SpeedLabel = New-Object System.Windows.Forms.Label
 $script:SpeedLabel.Dock = 'Fill'
 $script:SpeedLabel.AutoSize = $false
 $script:SpeedLabel.TextAlign = 'MiddleLeft'
 $script:SpeedLabel.Font = New-Object System.Drawing.Font("Consolas", 9)
 $script:SpeedLabel.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
-$ctrlCard.Controls.Add($script:SpeedLabel, 0, 7)
+$ctrlCard.Controls.Add($script:SpeedLabel, 0, 6)
 
 $speedButtons = New-Object System.Windows.Forms.TableLayoutPanel
 $speedButtons.Dock = 'Fill'
@@ -2073,21 +2159,21 @@ $speedButtons.RowCount = 1
 [void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 45)))
 [void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 20)))
 [void]$speedButtons.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 35)))
-$script:BtnSpeed = New-UIButton -Text "Medir descarga" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$script:BtnSpeed = New-UIButton -Text "Medir Cloudflare" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
 $speedButtons.Controls.Add($script:BtnSpeed, 0, 0)
 $script:BtnSpeedCancel = New-UIButton -Text "Cancelar" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
 $script:BtnSpeedCancel.Enabled = $false
 $speedButtons.Controls.Add($script:BtnSpeedCancel, 1, 0)
 $script:BtnInternet = New-UIButton -Text "Internet en vivo" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8
 $speedButtons.Controls.Add($script:BtnInternet, 2, 0)
-$ctrlCard.Controls.Add($speedButtons, 0, 8)
+$ctrlCard.Controls.Add($speedButtons, 0, 7)
 $script:ChkAutoVPN = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoVPN.Text = "Recuperar OpenVPN si la VPN se cae"
 $script:ChkAutoVPN.Checked = $true
 $script:ChkAutoVPN.Dock = 'Fill'
 $script:ChkAutoVPN.AutoSize = $false
 $script:ChkAutoVPN.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$ctrlCard.Controls.Add($script:ChkAutoVPN, 0, 9)
+$ctrlCard.Controls.Add($script:ChkAutoVPN, 0, 8)
 Update-SpeedUI
 
 $logBar = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -2114,6 +2200,14 @@ $btnClearLog = New-UIButton -Text "$($script:IcoX) Limpiar" -BackColor ([System.
 $btnClearLog.Width = 90
 $btnClearLog.Dock = 'None'
 $logBar.Controls.Add($btnClearLog)
+$btnFast = New-UIButton -Text "Fast.com" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$btnFast.Width = 100
+$btnFast.Dock = 'None'
+$logBar.Controls.Add($btnFast)
+$btnCloudflare = New-UIButton -Text "Cloudflare" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 28 -FontSize 8.5
+$btnCloudflare.Width = 110
+$btnCloudflare.Dock = 'None'
+$logBar.Controls.Add($btnCloudflare)
 $script:ChkAutoScroll = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoScroll.Text = "Auto-scroll"
 $script:ChkAutoScroll.Checked = $true
@@ -2258,7 +2352,7 @@ $script:BtnSpeed.Add_Click({
     $script:InternetText = "Internet ↓: midiendo..."
     Update-SpeedUI
     if (Start-BackgroundTask -Name 'Speed' -Mode 'Speed' -Payload @{}) {
-        Write-Log "Medición de descarga iniciada en segundo plano." "CYAN"
+        Write-Log "Medición automática con Cloudflare iniciada en segundo plano." "CYAN"
     }
     Update-ControlState
 })
@@ -2331,6 +2425,22 @@ $btnClearLog.Add_Click({
     $script:LogBox.Clear()
     $script:LogHistory.Clear()
     Write-Log "Registro limpiado." "INFO"
+})
+$btnFast.Add_Click({
+    try {
+        # Fast.com no publica una Endpoint estable para PowerShell; se abre su
+        # prueba oficial en el navegador. "Medir Cloudflare" usa su endpoint.
+        $null = Start-Process -FilePath 'https://fast.com/es/#'
+        Write-Log "Fast.com abierto en el navegador para realizar la prueba." "INFO"
+    }
+    catch { Write-Log "No se pudo abrir Fast.com: $($_.Exception.Message)" "ERROR" }
+})
+$btnCloudflare.Add_Click({
+    try {
+        $null = Start-Process -FilePath 'https://speed.cloudflare.com/'
+        Write-Log "Cloudflare abierto en el navegador como alternativa de prueba." "INFO"
+    }
+    catch { Write-Log "No se pudo abrir Cloudflare: $($_.Exception.Message)" "ERROR" }
 })
 $script:ListNetworks.Add_SelectedIndexChanged({
     if ($script:Monitoring) { return }

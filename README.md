@@ -236,6 +236,29 @@ cd 'D:\Proyectos\Github\WiFi-VPN-Shield'
 .\Optimizador-RAM-v1.ps1 -OcultarSistema
 ```
 
+### Por qué se abre en un proceso propio
+
+Windows Forms comparte el bucle de mensajes del hilo de la sesión de PowerShell. Si antes se
+abrió y cerró otro programa WinForms en la misma consola (por ejemplo `WiFi-VPN-Shield-v4.ps1`
+interrumpido con Ctrl+C o cerrado de forma anormal), su temporizador puede seguir registrado y
+disparar código de un script que ya no existe. El síntoma es una excepción dentro de esta
+aplicación que habla de funciones ajenas:
+
+```
+El término "Check-BackgroundJobs" no se reconoce como nombre de un cmdlet...
+```
+
+Ese error no proviene del optimizador: lo hereda del otro programa. Para eliminarlo de raíz,
+`Optimizador-RAM-v1.ps1` se **relanza en un proceso propio** con la consola oculta y devuelve el
+control al terminal; así la interfaz arranca siempre con un estado limpio. Si el proceso hijo no
+sobrevive al arranque (política de ejecución, ruta con permisos, etc.), el lanzador continúa en
+la consola en lugar de dejar al usuario sin ventana. Con `-SinAislar` se ejecuta en el proceso
+actual, útil solo para depurar.
+
+Además se registra un manejador de `Application.ThreadException`: cualquier excepción no
+controlada del bucle de mensajes se anota en el registro de la ventana y la aplicación sigue
+funcionando en lugar de mostrar el diálogo de bloqueo de .NET.
+
 ### Qué muestra
 
 - **Todas las aplicaciones y procesos** con memoria de trabajo, memoria privada, CPU
@@ -260,6 +283,9 @@ cd 'D:\Proyectos\Github\WiFi-VPN-Shield'
 | **Guardar informe** | Exporta memoria, procesos y recomendaciones a un `.txt` en UTF-8. |
 | **Refrescar / Ordenar** | Ordena por memoria, CPU, nombre o PID; la actualización automática (3 s por defecto) se puede pausar. |
 
+La barra de acciones usa dos filas fijas (acciones y opciones) para que ningún botón se recorte
+cuando la ventana está en su ancho mínimo.
+
 Además, el programa libera **su propia** memoria cuando supera 250 MB y aplica la misma
 política de registro acotado (128 KB) que el shield.
 
@@ -278,15 +304,19 @@ política de registro acotado (128 KB) que el shield.
 ### Validación pendiente en Windows 11
 
 1. Abrir `Optimizador-RAM-v1.ps1` con PowerShell 5.1 y con PowerShell 7 (sin y con
-   administrador) y comprobar que la lista, las barras y el porcentaje de cabecera se
-   actualizan sin parpadeos ni excepciones.
-2. Comparar la memoria de trabajo que muestra la lista con la del Administrador de tareas
+   administrador); comprobar que aparece una sola ventana (el proceso aislado), que la
+   consola queda libre y que la lista, las barras y el porcentaje de cabecera se actualizan
+   sin parpadeos ni excepciones.
+2. Repetir la prueba después de abrir y cerrar `WiFi-VPN-Shield-v4.ps1` en la misma consola
+   (incluso interrumpiéndolo con Ctrl+C): no debe aparecer ningún error de
+   `Check-BackgroundJobs` ni de funciones de otro script.
+3. Comparar la memoria de trabajo que muestra la lista con la del Administrador de tareas
    para tres aplicaciones conocidas (Edge, Explorador, WhatsApp).
-3. Pulsar **Liberar RAM** y verificar que el resumen coincide con la diferencia de memoria
+4. Pulsar **Liberar RAM** y verificar que el resumen coincide con la diferencia de memoria
    disponible antes y después, y que ninguna aplicación se cierra.
-4. Finalizar una aplicación de prueba y confirmar que el proceso desaparece y que los
+5. Finalizar una aplicación de prueba y confirmar que el proceso desaparece y que los
    procesos protegidos no se pueden cerrar.
-5. Dejar la ventana abierta 10 minutos y comprobar que la memoria del propio optimizador
+6. Dejar la ventana abierta 10 minutos y comprobar que la memoria del propio optimizador
    (`RAM app:` en el pie) se mantiene estable.
 
 ## Prompt profesional reutilizable

@@ -39,6 +39,17 @@
 .PARAMETER OcultarSistema
     Arranca con la casilla "Ocultar procesos del sistema" marcada.
 
+.PARAMETER SinAislar
+    Ejecuta la interfaz en el proceso actual de PowerShell en lugar de abrir un proceso
+    propio. Solo para depurar: si en esa misma sesión se abrió y cerró otro programa
+    WinForms (por ejemplo Wi-Fi VPN Shield), sus temporizadores pueden seguir vivos y el
+    bucle de mensajes compartido terminaría ejecutándolos.
+
+.NOTES
+    Por defecto la aplicación se relanza en un proceso propio con la ventana de consola
+    oculta. Eso la aísla de cualquier resto de una app anterior en la misma sesión y deja
+    el terminal libre de inmediato.
+
 .EXAMPLE
     .\Optimizador-RAM.ps1
 
@@ -50,15 +61,78 @@
 param(
     [int]$UmbralMB = 100,
     [int]$IntervaloActualizacionSegundos = 3,
-    [switch]$OcultarSistema
+    [switch]$OcultarSistema,
+    [switch]$SinAislar,
+    [switch]$ProcesoAislado
 )
 
 Set-StrictMode -Version 1.0
 $ErrorActionPreference = "Stop"
 
+# ============================================================================
+# Aislamiento del proceso.
+# Windows Forms comparte el bucle de mensajes del hilo de la sesión de PowerShell.
+# Si antes se abrió y cerró otro programa WinForms (Wi-Fi VPN Shield v3/v4) y su
+# temporizador no llegó a liberarse, ese temporizador sigue disparando y ejecuta
+# código de un script que ya no existe: el síntoma típico es una excepción
+# "El término Check-BackgroundJobs no se reconoce" dentro de esta aplicación.
+# Abrir la interfaz en un proceso propio elimina el problema de raíz.
+# ============================================================================
+$script:ModoAislado = [bool]$ProcesoAislado
+
+if (-not $ProcesoAislado -and -not $SinAislar) {
+    $rutaScript = [string]$PSCommandPath
+    if ([string]::IsNullOrWhiteSpace($rutaScript)) {
+        try { $rutaScript = [string]$MyInvocation.MyCommand.Path } catch { $rutaScript = "" }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($rutaScript)) {
+        $nombreMotor = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+        $ejecutable = Join-Path -Path $PSHOME -ChildPath $nombreMotor
+        $argumentos = @('-NoProfile')
+        $politica = $null
+        try { $politica = Get-ExecutionPolicy -ErrorAction Stop } catch { }
+        if (-not [string]::IsNullOrWhiteSpace($politica) -and $politica -ne 'Undefined') {
+            $argumentos += @('-ExecutionPolicy', [string]$politica)
+        }
+        $argumentos += @('-File', ('"' + $rutaScript + '"'), '-ProcesoAislado')
+        $argumentos += @('-UmbralMB', [string]$UmbralMB)
+        $argumentos += @('-IntervaloActualizacionSegundos', [string]$IntervaloActualizacionSegundos)
+        if ($OcultarSistema) { $argumentos += '-OcultarSistema' }
+        try {
+            $parametrosInicio = @{
+                FilePath = $ejecutable
+                ArgumentList = $argumentos
+                WindowStyle = 'Hidden'
+                WorkingDirectory = (Split-Path -Parent $rutaScript)
+                PassThru = $true
+                ErrorAction = 'Stop'
+            }
+            $procesoLanzado = Start-Process @parametrosInicio
+            # Si el hijo no sobrevive al arranque (política de ejecución, ruta, etc.)
+            # se continúa aquí en lugar de dejar al usuario sin ventana.
+            Start-Sleep -Milliseconds 1200
+            $sigueVivo = $true
+            try { $sigueVivo = -not $procesoLanzado.HasExited } catch { $sigueVivo = $true }
+            if ($sigueVivo) {
+                Write-Host "Optimizador de RAM iniciado en un proceso propio (PID $($procesoLanzado.Id))." -ForegroundColor Green
+                Write-Host "La ventana queda independiente de esta consola; puedes cerrarla cuando quieras." -ForegroundColor DarkGray
+                exit 0
+            }
+            Write-Host "El proceso aislado terminó al arrancar. Se continúa en esta consola." -ForegroundColor Yellow
+        }
+        catch {
+            Write-Host "No se pudo abrir el proceso aislado ($($_.Exception.Message)). Se continúa en este proceso." -ForegroundColor Yellow
+        }
+    }
+}
+
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
+
+# Las excepciones no controladas del bucle de mensajes se registran en lugar de
+# mostrar el diálogo de bloqueo de .NET y cerrar la aplicación.
+[System.Windows.Forms.Application]::SetUnhandledExceptionMode([System.Windows.Forms.UnhandledExceptionMode]::CatchException)
 
 # ============================================================================
 # API nativa: memoria del sistema y liberación del working set.
@@ -182,6 +256,7 @@ $script:CoreCount = [Environment]::ProcessorCount
 $script:BytesPerMB = 1048576.0
 $script:MemoryAutoTrimMB = 250
 $script:LastSelfTrim = [DateTime]::MinValue
+$script:ThreadExceptionHandler = $null
 
 # ============================================================================
 # Utilidades de formato y registro
@@ -900,7 +975,7 @@ $root.BackColor = $script:ColorFondo
 [void]$root.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 64)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 380)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 90)))
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 70)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
 $form.Controls.Add($root)
@@ -1153,34 +1228,55 @@ $script:LstTips.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
 $cardInferior.Controls.Add($script:LstTips, 0, 3)
 
 # --- Barra de acciones ------------------------------------------------------
-$toolBar = New-Object System.Windows.Forms.FlowLayoutPanel
+# Dos filas fijas (acciones y opciones) en lugar de un FlowLayoutPanel único con
+# 11 controles: así nada se recorta cuando la ventana está en su ancho mínimo.
+$toolBar = New-Object System.Windows.Forms.TableLayoutPanel
 $toolBar.Dock = 'Fill'
-$toolBar.WrapContents = $true
-$toolBar.AutoScroll = $false
+$toolBar.ColumnCount = 1
+$toolBar.RowCount = 2
 $toolBar.BackColor = $script:ColorTarjeta
-$toolBar.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 3)
+$toolBar.Padding = New-Object System.Windows.Forms.Padding(6, 5, 6, 2)
+[void]$toolBar.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+[void]$toolBar.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
+[void]$toolBar.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 30)))
 $root.Controls.Add($toolBar, 0, 2)
 
-$script:BtnRefresh = New-UIButton -Text "$($script:IcoRefresh) Refrescar" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 110
-$toolBar.Controls.Add($script:BtnRefresh)
+$barraAcciones = New-Object System.Windows.Forms.FlowLayoutPanel
+$barraAcciones.Dock = 'Fill'
+$barraAcciones.WrapContents = $false
+$barraAcciones.AutoScroll = $false
+$barraAcciones.BackColor = $script:ColorTarjeta
+$barraAcciones.Margin = New-Object System.Windows.Forms.Padding(0)
+$toolBar.Controls.Add($barraAcciones, 0, 0)
 
-$script:BtnTrimAll = New-UIButton -Text "$($script:IcoOk) Liberar RAM" -BackColor ([System.Drawing.Color]::FromArgb(16, 185, 129)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 130
-$toolBar.Controls.Add($script:BtnTrimAll)
+$barraOpciones = New-Object System.Windows.Forms.FlowLayoutPanel
+$barraOpciones.Dock = 'Fill'
+$barraOpciones.WrapContents = $false
+$barraOpciones.AutoScroll = $false
+$barraOpciones.BackColor = $script:ColorTarjeta
+$barraOpciones.Margin = New-Object System.Windows.Forms.Padding(0)
+$toolBar.Controls.Add($barraOpciones, 0, 1)
 
-$script:BtnTrimSel = New-UIButton -Text "$($script:IcoGear) Liberar seleccionada" -BackColor ([System.Drawing.Color]::FromArgb(71, 85, 105)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 160
-$toolBar.Controls.Add($script:BtnTrimSel)
+$script:BtnRefresh = New-UIButton -Text "$($script:IcoRefresh) Refrescar" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 100
+$barraAcciones.Controls.Add($script:BtnRefresh)
 
-$script:BtnKill = New-UIButton -Text "$($script:IcoX) Finalizar app" -BackColor ([System.Drawing.Color]::FromArgb(153, 27, 27)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 130
-$toolBar.Controls.Add($script:BtnKill)
+$script:BtnTrimAll = New-UIButton -Text "$($script:IcoOk) Liberar RAM" -BackColor ([System.Drawing.Color]::FromArgb(16, 185, 129)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 118
+$barraAcciones.Controls.Add($script:BtnTrimAll)
 
-$script:BtnDetail = New-UIButton -Text "$($script:IcoInfo) Detalle" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 95
-$toolBar.Controls.Add($script:BtnDetail)
+$script:BtnTrimSel = New-UIButton -Text "$($script:IcoGear) Liberar seleccionada" -BackColor ([System.Drawing.Color]::FromArgb(71, 85, 105)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 152
+$barraAcciones.Controls.Add($script:BtnTrimSel)
 
-$script:BtnTips = New-UIButton -Text "$($script:IcoGear) Recomendaciones" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 150
-$toolBar.Controls.Add($script:BtnTips)
+$script:BtnKill = New-UIButton -Text "$($script:IcoX) Finalizar app" -BackColor ([System.Drawing.Color]::FromArgb(153, 27, 27)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 118
+$barraAcciones.Controls.Add($script:BtnKill)
 
-$script:BtnReport = New-UIButton -Text "$($script:IcoSave) Guardar informe" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 140
-$toolBar.Controls.Add($script:BtnReport)
+$script:BtnDetail = New-UIButton -Text "$($script:IcoInfo) Detalle" -BackColor ([System.Drawing.Color]::FromArgb(30, 41, 59)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 88
+$barraAcciones.Controls.Add($script:BtnDetail)
+
+$script:BtnTips = New-UIButton -Text "$($script:IcoGear) Recomendaciones" -BackColor ([System.Drawing.Color]::FromArgb(8, 145, 178)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 142
+$barraAcciones.Controls.Add($script:BtnTips)
+
+$script:BtnReport = New-UIButton -Text "$($script:IcoSave) Guardar informe" -BackColor ([System.Drawing.Color]::FromArgb(51, 65, 85)) -ForeColor $script:ColorTexto -Height 26 -FontSize 8 -Width 132
+$barraAcciones.Controls.Add($script:BtnReport)
 
 $script:CmbOrden = New-Object System.Windows.Forms.ComboBox
 $script:CmbOrden.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
@@ -1188,38 +1284,38 @@ $script:CmbOrden.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $script:CmbOrden.BackColor = $script:ColorFondo
 $script:CmbOrden.ForeColor = $script:ColorTexto
 $script:CmbOrden.Font = New-Object System.Drawing.Font("Segoe UI", 8, [System.Drawing.FontStyle]::Bold)
-$script:CmbOrden.Width = 130
-$script:CmbOrden.Margin = New-Object System.Windows.Forms.Padding(6, 4, 2, 2)
+$script:CmbOrden.Width = 120
+$script:CmbOrden.Margin = New-Object System.Windows.Forms.Padding(4, 2, 2, 2)
 [void]$script:CmbOrden.Items.Add("Memoria")
 [void]$script:CmbOrden.Items.Add("CPU")
 [void]$script:CmbOrden.Items.Add("Nombre")
 [void]$script:CmbOrden.Items.Add("PID")
 $script:CmbOrden.SelectedIndex = 0
-$toolBar.Controls.Add($script:CmbOrden)
+$barraOpciones.Controls.Add($script:CmbOrden)
 
 $script:ChkOcultarSistema = New-Object System.Windows.Forms.CheckBox
 $script:ChkOcultarSistema.Text = "Ocultar procesos del sistema"
 $script:ChkOcultarSistema.Checked = [bool]$OcultarSistema
 $script:ChkOcultarSistema.AutoSize = $true
 $script:ChkOcultarSistema.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$script:ChkOcultarSistema.Margin = New-Object System.Windows.Forms.Padding(8, 8, 2, 2)
-$toolBar.Controls.Add($script:ChkOcultarSistema)
+$script:ChkOcultarSistema.Margin = New-Object System.Windows.Forms.Padding(10, 6, 2, 2)
+$barraOpciones.Controls.Add($script:ChkOcultarSistema)
 
 $script:ChkAuto = New-Object System.Windows.Forms.CheckBox
 $script:ChkAuto.Text = "Actualizar automáticamente"
 $script:ChkAuto.Checked = $true
 $script:ChkAuto.AutoSize = $true
 $script:ChkAuto.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$script:ChkAuto.Margin = New-Object System.Windows.Forms.Padding(8, 8, 2, 2)
-$toolBar.Controls.Add($script:ChkAuto)
+$script:ChkAuto.Margin = New-Object System.Windows.Forms.Padding(10, 6, 2, 2)
+$barraOpciones.Controls.Add($script:ChkAuto)
 
 $script:ChkAutoScroll = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoScroll.Text = "Auto-scroll del registro"
 $script:ChkAutoScroll.Checked = $true
 $script:ChkAutoScroll.AutoSize = $true
 $script:ChkAutoScroll.ForeColor = [System.Drawing.Color]::FromArgb(156, 163, 175)
-$script:ChkAutoScroll.Margin = New-Object System.Windows.Forms.Padding(8, 8, 2, 2)
-$toolBar.Controls.Add($script:ChkAutoScroll)
+$script:ChkAutoScroll.Margin = New-Object System.Windows.Forms.Padding(10, 6, 2, 2)
+$barraOpciones.Controls.Add($script:ChkAutoScroll)
 
 # --- Registro --------------------------------------------------------------
 $logContainer = New-Object System.Windows.Forms.Panel
@@ -1303,6 +1399,12 @@ $form.Add_FormClosing({
 
 $form.Add_Shown({
     Write-Log "=== OPTIMIZADOR DE RAM v1.0 INICIADO ===" "CYAN"
+    if ($script:ModoAislado) {
+        Write-Log "Proceso propio (PID $PID): la interfaz está aislada de otras apps de la consola." "INFO"
+    }
+    else {
+        Write-Log "Ejecución en el proceso de PowerShell (-SinAislar): si otra app WinForms dejó temporizadores vivos, pueden aparecer errores ajenos." "WARN"
+    }
     Write-Log "Leyendo memoria del sistema y procesos. Umbral de liberación: $UmbralMB MB." "INFO"
     if (-not (Initialize-NativeApi)) {
         Write-Log "La API nativa no está disponible; el programa funcionará en modo solo lectura." "ERROR"
@@ -1341,6 +1443,14 @@ $script:MemoryTimer.Add_Tick({
     catch { }
 })
 $script:MemoryTimer.Start()
+
+# Cualquier excepción no controlada del bucle de mensajes (propia o heredada de
+# otra app WinForms de la misma sesión) se registra y la ventana sigue viva.
+$script:ThreadExceptionHandler = [System.Threading.ThreadExceptionEventHandler]{
+    param([object]$sender, [System.Threading.ThreadExceptionEventArgs]$eventArgs)
+    try { Write-Log "Excepción no controlada en la interfaz: $($eventArgs.Exception.Message)" "ERROR" } catch { }
+}
+[System.Windows.Forms.Application]::add_ThreadException($script:ThreadExceptionHandler)
 
 Update-RendimientoPropio
 [System.Windows.Forms.Application]::Run($form)

@@ -92,6 +92,14 @@ Esta iteración usa el mismo criterio para este proyecto:
   `GlobalMemoryStatusEx` (sin CIM en el bucle), liberación de working set global o por
   proceso, finalización con confirmación, recomendaciones de rendimiento, informe en texto
   y política de memoria propia. No depende del shield ni toca Wi-Fi/VPN.
+- El optimizador se relanza en un proceso propio (`-ProcesoAislado`) porque Windows Forms
+  comparte el bucle de mensajes del hilo de PowerShell: un temporizador que quedó vivo al
+  cerrar otro programa WinForms de la misma consola ejecuta código de un script ya inexistente
+  y produce errores como `El término "Check-BackgroundJobs" no se reconoce`. Se añaden además
+  `-SinAislar` para depurar, un manejador de `Application.ThreadException` y una barra de
+  acciones en dos filas para que nada se recorte en el ancho mínimo.
+- `WiFi-VPN-Shield-v3.ps1` se guarda también con BOM UTF-8 para que `Tools/Test-Sintaxis.ps1`
+  no lo marque y PowerShell 5.1 no lea sus acentos como ANSI.
 
 ### Validación pendiente en Windows 11
 

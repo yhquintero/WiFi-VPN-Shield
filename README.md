@@ -105,6 +105,85 @@ La vigilancia puede reconectar Wi-Fi y recuperar servicios o adaptadores VPN exi
 sin reiniciar TCP/IP automáticamente. No garantiza que la VPN nunca se desconecte ni que
 la velocidad supere el ancho de banda contratado.
 
+### Uso de memoria (RAM)
+
+La interfaz y cada tarea `Start-Job` son procesos PowerShell independientes. Una sesión
+con vigilancia y monitor de Internet activos ocupa, como mínimo, tres procesos: la suma
+puede superar los 300 MB y crece si el código repite consultas o conserva estado. Esta
+iteración reduce ese consumo sin quitar funciones.
+
+**Consultas de red**
+
+- La vigilancia lee la asociación Wi-Fi con `netsh` en cada vuelta, pero las direcciones
+  (`Get-NetAdapter`, `Get-NetIPConfiguration`, `Get-NetIPAddress`, `Get-NetRoute`) se
+  cachean y se refrescan cada 9 segundos. Antes se repetían hasta cinco llamadas CIM cada
+  3 segundos, unas 6.000 por hora.
+- `Get-LinkStatistics` reutiliza el objeto de adaptador ya leído en lugar de resolverlo de
+  nuevo; `Resolve-WiFiAddressInfo` concentra las consultas de direcciones en un solo lugar.
+- La comprobación de Internet pasa a cada 30 segundos cuando el acceso está confirmado y
+  se mantiene en 15 segundos cuando falla, para recuperar el estado rápido.
+- El barrido de redes alternativas (`netsh wlan show networks` + `show profiles`) se hace
+  cada 60 segundos con el enlace sano y cada 20 segundos cuando el enlace falla.
+
+**Interfaz**
+
+- El temporizador principal pasa de 500 ms a 1 segundo y solo llama a `Receive-Job`
+  cuando la tarea informa `HasMoreData`; ya no se vacía una tarea vacía dos veces por
+  segundo.
+- El gráfico repinta únicamente cuando entra una muestra nueva (cada ~3 s) y reutiliza
+  fuentes, lápices y rellenos GDI+ creados una sola vez; antes se creaban y destruían dos
+  veces por segundo. Los pinceles se liberan al cerrar la ventana.
+- El registro visible se limita a 128 KB y conserva las últimas 600 líneas; el historial
+  para guardar el log sigue en 2.000 líneas.
+- El estado de los controles se recalcula solo cuando cambia la firma de tareas activas.
+
+**Liberación de memoria y medición**
+
+- El pie de la ventana muestra `RAM: <working set> MB (privada <x> MB) | tareas: n`, y el
+  botón **[RAM] Liberar memoria** abre un informe con la memoria del proceso, el montículo
+  administrado, los procesos de cada tarea y el resultado de la liberación.
+- `Invoke-WorkingSetTrim` ejecuta el recolector y `EmptyWorkingSet` (psapi) sobre el propio
+  proceso. Nunca toca otros programas ni cierra nada: solo devuelve páginas inactivas y el
+  proceso las vuelve a paginar cuando las necesita.
+- La liberación automática se comprueba cada 20 segundos, actúa solo si la memoria privada
+  supera el umbral (**350 MB** por defecto) y como máximo una vez cada 10 minutos para no
+  provocar fallos de página continuos. Los workers aplican la misma política en su propio
+  bucle (200 MB en la vigilancia, 150 MB en el monitor de Internet).
+- Parámetros: `-MemoryAutoTrimMB <int>` cambia el umbral (`0` la desactiva) y
+  `-NoMemoryAutoTrim` la desactiva por completo. Ambos se conservan al relanzar con UAC.
+
+```powershell
+.\WiFi-VPN-Shield-v4.ps1                      # umbral de 350 MB
+.\WiFi-VPN-Shield-v4.ps1 -MemoryAutoTrimMB 500
+.\WiFi-VPN-Shield-v4.ps1 -NoMemoryAutoTrim
+```
+
+**Herramienta de diagnóstico del sistema**
+
+`Tools/Optimizar-RAM.ps1` informa del estado real de la RAM (total, en uso, disponible y
+compromiso), lista los procesos que más consumen, detecta patrones habituales (navegadores
+con muchas pestañas, fondos animados, indexadores, clientes Electron, procesos PowerShell
+de tareas) y, solo con `-Aplicar`, libera el working set de los procesos de usuario por
+encima de `-UmbralMB` tras pedir confirmación. No termina procesos, no toca servicios ni
+modifica el arranque.
+
+```powershell
+.\Tools\Optimizar-RAM.ps1
+.\Tools\Optimizar-RAM.ps1 -IncluirInicio -ExportarCsv "$env:TEMP\ram.csv"
+.\Tools\Optimizar-RAM.ps1 -Aplicar -UmbralMB 400
+```
+
+**Qué no hace esta iteración**
+
+- No reduce el número de tareas simultáneas: `Scan → Auto → Connect` y los monitores siguen
+  siendo procesos aparte por diseño. Detener la vigilancia o el monitor de Internet desde la
+  interfaz es la forma directa de recuperar esos 80–150 MB por tarea.
+- No mueve el trabajo pesado a un hilo del proceso de la interfaz ni cambia el transporte de
+  workers.
+- La memoria de un proceso PowerShell depende del recolector: el working set puede volver a
+  subir tras una liberación y estabilizarse después. La cifra válida es la de una sesión
+  larga (varias horas) comparada con la versión anterior en el mismo equipo.
+
 ### Interfaz compacta
 
 La iteración aplicada según `PROMPT_ESPECIAL.md` corrige el estiramiento de los
@@ -165,6 +244,13 @@ Ejecuta las siguientes comprobaciones:
    `powershell.exe -ExecutionPolicy Bypass -File .\WiFi-VPN-Shield-v4.ps1`; confirma la
    solicitud UAC y comprueba que se abre una sola instancia, que la directiva global no
    cambia y que no hay un bucle de elevación. Repite con `pwsh.exe` en PowerShell 7.
+9. Memoria: durante una sesión de al menos dos horas con vigilancia y monitor de Internet
+   activos, anota en el Administrador de tareas (pestaña Detalles, columna Memoria privada)
+   el consumo de la interfaz y de cada proceso `pwsh`/`powershell`. Abre **[RAM] Liberar
+   memoria** y comprueba que el informe muestra el antes/después y que el programa sigue
+   vigilando tras la liberación. La cifra inicial de referencia en este equipo fue 1,31 GB
+   para la interfaz y 1,14 GB en un worker; ambas deben quedar muy por debajo al repetir la
+   prueba con la misma carga y sin reiniciar Windows.
 
 Para considerar resueltos estos fallos se requiere el recorrido completo `Scan → Auto →
 Connect`, el inicio de los monitores y dos muestras consecutivas con RX/TX medidos. La

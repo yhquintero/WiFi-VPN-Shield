@@ -73,6 +73,16 @@ Esta iteración usa el mismo criterio para este proyecto:
 - Cabecera que distingue Wi-Fi asociado, enlace saludable e Internet confirmado
   mediante respuestas HTTP reales; iconos de controles con marcas ASCII o GDI+.
 - Controles más compactos y panel de registro con tipografía reducida.
+- **Memoria**: caché de direcciones CIM en la vigilancia (refresco cada 9 s), reutilización
+  del adaptador en `Get-LinkStatistics`, intervalos adaptativos (Internet 30/15 s, barrido
+  Wi-Fi 60/20 s), temporizador de la UI a 1 s con `HasMoreData`, repintado por versión de
+  muestras, recursos GDI+ del gráfico creados una vez y liberados al cerrar, registro
+  acotado a 128 KB / 600 líneas y liberación del working set (`EmptyWorkingSet`) con umbral
+  y cadencia mínima, tanto en la interfaz (`-MemoryAutoTrimMB`, `-NoMemoryAutoTrim`) como en
+  cada worker.
+- Herramienta `Tools/Optimizar-RAM.ps1`: informe de RAM del sistema, procesos principales,
+  patrones de consumo y liberación opcional del working set con confirmación; nunca termina
+  procesos ni modifica el arranque.
 
 ### Validación pendiente en Windows 11
 
@@ -92,6 +102,11 @@ Esta iteración usa el mismo criterio para este proyecto:
 5. Revisar VPN, medición de Internet y reparación profunda por separado; verificar
    también que Wi-Fi asociado sin HTTP real no se presenta como Internet confirmado.
    No dar estos puntos por validados solo porque la sintaxis sea correcta.
+6. Memoria: sesión de dos horas con vigilancia e Internet en vivo, comparando la memoria
+   privada de la interfaz y de cada proceso de tarea con el Administrador de tareas y con el
+   botón **[RAM] Liberar memoria**. Confirmar que el programa sigue vigilando después de la
+   liberación, que el gráfico y el registro no crecen sin límite y que el informe de la
+   herramienta `Tools/Optimizar-RAM.ps1` coincide con el Administrador de tareas.
 
 ## Uso en una iteración posterior
 

@@ -1,4 +1,4 @@
-﻿<#
+﻿﻿<#
 .SYNOPSIS
     Wi-Fi Lock & VPN Shield v4.0 para Windows 11 / MediaTek MT7921.
 .DESCRIPTION
@@ -29,7 +29,11 @@ param(
     [string]$Mode = "UI",
     [string]$Payload = "{}",
     [switch]$FromJobWrapper,
-    [switch]$ElevationAttempted
+    [switch]$ElevationAttempted,
+    # Memoria: umbral de bytes privados del proceso de la UI por encima del cual
+    # se libera el working set (0 desactiva la liberación automática).
+    [int]$MemoryAutoTrimMB = 350,
+    [switch]$NoMemoryAutoTrim
 )
 
 # Parser de compatibilidad para paquetes v1 y Mode|base64:... . Los trabajos
@@ -124,6 +128,10 @@ if (-not $isAdministrator) {
                     $elevationArguments += @('-ExecutionPolicy', [string]$currentExecutionPolicy)
                 }
                 $elevationArguments += @('-File', ('"' + $scriptPathForElevation + '"'), '-ElevationAttempted')
+                if ($PSBoundParameters.ContainsKey('MemoryAutoTrimMB')) {
+                    $elevationArguments += @('-MemoryAutoTrimMB', [string]$MemoryAutoTrimMB)
+                }
+                if ($NoMemoryAutoTrim) { $elevationArguments += '-NoMemoryAutoTrim' }
                 $elevationParameters = @{
                     FilePath = $powerShellPath
                     ArgumentList = $elevationArguments
@@ -156,6 +164,147 @@ if (-not $isAdministrator) {
 # Funciones compartidas. En modo UI no se ejecutan comandos pesados; en modo worker
 # se usan dentro de un proceso Start-Job independiente.
 # ============================================================================
+
+# ============================================================================
+# Memoria del proceso: medición y liberación controlada del working set.
+# Vive en la sección compartida para que la UI y cada worker puedan limitar
+# su propio consumo sin depender de herramientas externas ni de reinicios.
+# EmptyWorkingSet no destruye datos: solo devuelve páginas inactivas al sistema
+# y el proceso las vuelve a paginar cuando realmente las necesita.
+# ============================================================================
+$script:WorkingSetTrimApiState = 0          # 0 = sin probar, 1 = disponible, -1 = no disponible
+$script:LastWorkingSetTrim = [DateTime]::MinValue
+$script:LastWorkingSetTrimSkip = [DateTime]::MinValue
+# Se guarda un único objeto Process del propio proceso: crearlo en cada medición
+# dejaría identificadores abiertos hasta la siguiente recolección.
+$script:SelfProcess = $null
+
+function Get-SelfProcess {
+    if ($null -eq $script:SelfProcess) {
+        $script:SelfProcess = [System.Diagnostics.Process]::GetCurrentProcess()
+    }
+    return $script:SelfProcess
+}
+
+function Initialize-WorkingSetTrimApi {
+    if ($script:WorkingSetTrimApiState -eq 1) { return $true }
+    if ($script:WorkingSetTrimApiState -eq -1) { return $false }
+    try {
+        Add-Type -ErrorAction Stop -Namespace 'WiFiVpnShield' -Name 'MemoryApi' -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("psapi.dll", SetLastError = true)]
+public static extern bool EmptyWorkingSet(System.IntPtr hProcess);
+'@
+        $script:WorkingSetTrimApiState = 1
+    }
+    catch {
+        # Si el tipo ya existe (por una carga previa) el error es inofensivo.
+        if ([string]$_.Exception.Message -match 'already exists|ya existe') {
+            $script:WorkingSetTrimApiState = 1
+        }
+        else {
+            $script:WorkingSetTrimApiState = -1
+        }
+    }
+    return ($script:WorkingSetTrimApiState -eq 1)
+}
+
+function Get-CurrentProcessMemory {
+    param([switch]$IncludeManagedHeap)
+    $memory = [pscustomobject]@{
+        WorkingSetMB = 0.0; PrivateMB = 0.0; ManagedMB = 0.0; Threads = 0; Handles = 0; Available = $false
+    }
+    try {
+        $process = Get-SelfProcess
+        $process.Refresh()
+        $memory.WorkingSetMB = [math]::Round($process.WorkingSet64 / 1048576.0, 1)
+        $memory.PrivateMB = [math]::Round($process.PrivateMemorySize64 / 1048576.0, 1)
+        $memory.Threads = [int]$process.Threads.Count
+        $memory.Handles = [int]$process.HandleCount
+        $memory.Available = $true
+    }
+    catch { }
+    if ($IncludeManagedHeap) {
+        try { $memory.ManagedMB = [math]::Round(([System.GC]::GetTotalMemory($false) / 1048576.0), 1) } catch { }
+    }
+    return $memory
+}
+
+function Invoke-WorkingSetTrim {
+    param(
+        [int]$ThresholdPrivateMB = 0,
+        [int]$MinIntervalSeconds = 300,
+        [switch]$Force
+    )
+
+    $result = [pscustomobject]@{
+        TrimApplied = $false; Skipped = ""; Reason = ""
+        WorkingSetBeforeMB = 0.0; WorkingSetAfterMB = 0.0
+        PrivateBeforeMB = 0.0; PrivateAfterMB = 0.0
+        ManagedBeforeMB = 0.0; ManagedAfterMB = 0.0
+    }
+
+    $now = Get-Date
+    if (-not $Force -and $MinIntervalSeconds -gt 0 -and
+        ($now - $script:LastWorkingSetTrim).TotalSeconds -lt $MinIntervalSeconds) {
+        $result.Skipped = "intervalo"
+        return $result
+    }
+
+    $before = Get-CurrentProcessMemory -IncludeManagedHeap
+    if (-not $before.Available) {
+        $result.Skipped = "sin-datos"
+        return $result
+    }
+    $result.WorkingSetBeforeMB = $before.WorkingSetMB
+    $result.PrivateBeforeMB = $before.PrivateMB
+    $result.ManagedBeforeMB = $before.ManagedMB
+
+    # El umbral evita liberar memoria cuando el proceso ya es pequeño: forzar
+    # la liberación en cada ciclo solo produciría fallos de página innecesarios.
+    if (-not $Force -and $ThresholdPrivateMB -gt 0 -and $before.PrivateMB -lt $ThresholdPrivateMB) {
+        $script:LastWorkingSetTrimSkip = $now
+        $result.Skipped = "umbral"
+        $result.Reason = "Privada $($before.PrivateMB) MB < umbral $ThresholdPrivateMB MB"
+        return $result
+    }
+
+    $script:LastWorkingSetTrim = $now
+    try {
+        [System.GC]::Collect()
+        [System.GC]::WaitForPendingFinalizers()
+        [System.GC]::Collect()
+        if (Initialize-WorkingSetTrimApi) {
+            try {
+                $result.TrimApplied = [bool][WiFiVpnShield.MemoryApi]::EmptyWorkingSet((Get-SelfProcess).Handle)
+            }
+            catch { $result.TrimApplied = $false }
+        }
+        else {
+            $result.Reason = "EmptyWorkingSet no disponible; solo se ejecutó el recolector."
+        }
+    }
+    catch { $result.Reason = [string]$_.Exception.Message }
+
+    $after = Get-CurrentProcessMemory -IncludeManagedHeap
+    if ($after.Available) {
+        $result.WorkingSetAfterMB = $after.WorkingSetMB
+        $result.PrivateAfterMB = $after.PrivateMB
+        $result.ManagedAfterMB = $after.ManagedMB
+    }
+    return $result
+}
+
+function Format-WorkingSetTrimText {
+    param([object]$Trim)
+    if ($null -eq $Trim) { return "Memoria: sin cambios (no se ejecutó la liberación)." }
+    if (-not $Trim.TrimApplied -and [string]::IsNullOrWhiteSpace($Trim.Reason)) {
+        return "Memoria: liberación no aplicada ($($Trim.Skipped))."
+    }
+    $freed = [math]::Round(($Trim.WorkingSetBeforeMB - $Trim.WorkingSetAfterMB), 1)
+    $text = "Memoria liberada: working set $($Trim.WorkingSetBeforeMB) MB -> $($Trim.WorkingSetAfterMB) MB ($freed MB devueltos)"
+    if (-not [string]::IsNullOrWhiteSpace($Trim.Reason)) { $text += "; $($Trim.Reason)" }
+    return $text
+}
 
 function Queue-WorkerEvent {
     param([object]$Event)
@@ -325,8 +474,83 @@ function Get-OSInfo {
     return [pscustomobject]@{ Name = $name; Build = [string]$property.CurrentBuild }
 }
 
+function Resolve-WiFiAddressInfo {
+    # Direcciones IPv4/gateway por CIM. Se aísla en su propia función para que la
+    # vigilancia pueda reutilizar el resultado y no repetir llamadas CIM cada vuelta.
+    param([object]$Info, [string]$AdapterName)
+
+    $wifiAdapter = $null
+    try { $wifiAdapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
+
+    try {
+        # Get-NetIPConfiguration no admite -AddressFamily ni -InterfaceDescription
+        # en Windows PowerShell 5.1; se filtra por índice o alias de la interfaz.
+        $ipConfiguration = @()
+        if ($null -ne $wifiAdapter) {
+            $ipConfiguration = @(Get-NetIPConfiguration -InterfaceIndex $wifiAdapter.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1)
+        }
+        else {
+            $ipConfiguration = @(Get-NetIPConfiguration -InterfaceAlias $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1)
+        }
+        if ($ipConfiguration.Count -gt 0 -and $null -ne $ipConfiguration[0]) {
+            $ipv4 = @($ipConfiguration[0].IPv4Address) | Where-Object {
+                $null -ne $_ -and $_.IPAddress -ne "0.0.0.0" -and $_.IPAddress -notlike "169.254.*"
+            } | Select-Object -First 1
+            if ($null -ne $ipv4) { $info.IPv4 = [string]$ipv4.IPAddress }
+            $gateway = @($ipConfiguration[0].IPv4DefaultGateway) | Where-Object {
+                $null -ne $_ -and $_.NextHop -ne "0.0.0.0"
+            } | Select-Object -First 1
+            if ($null -ne $gateway) { $info.Gateway = [string]$gateway.NextHop }
+        }
+    }
+    catch {
+        $info.IpError = "No se pudo leer Get-NetIPConfiguration: $($_.Exception.Message)"
+    }
+
+    # Fallbacks por índice de interfaz para configuraciones IPv4 parciales.
+    if ([string]::IsNullOrWhiteSpace($info.IPv4)) {
+        try {
+            if ($null -ne $wifiAdapter) {
+                $ipAddress = Get-NetIPAddress -InterfaceIndex $wifiAdapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.AddressState -eq "Preferred" -and $_.IPAddress -ne "0.0.0.0" -and $_.IPAddress -notlike "169.254.*"
+                    } | Select-Object -First 1
+            }
+            else {
+                $ipAddress = Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.AddressState -eq "Preferred" -and $_.IPAddress -ne "0.0.0.0" -and $_.IPAddress -notlike "169.254.*"
+                    } | Select-Object -First 1
+            }
+            if ($null -ne $ipAddress) { $info.IPv4 = [string]$ipAddress.IPAddress }
+        }
+        catch {
+            $info.IpError = "No se pudo leer Get-NetIPAddress: $($_.Exception.Message)"
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($info.Gateway) -and $null -ne $wifiAdapter) {
+        try {
+            $route = Get-NetRoute -InterfaceIndex $wifiAdapter.InterfaceIndex -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+                Sort-Object RouteMetric | Select-Object -First 1
+            if ($null -ne $route -and $route.NextHop -ne "0.0.0.0") { $info.Gateway = [string]$route.NextHop }
+        }
+        catch {
+            $info.IpError = "No se pudo leer Get-NetRoute: $($_.Exception.Message)"
+        }
+    }
+
+    return $wifiAdapter
+}
+
 function Get-CurrentWiFiInfo {
-    param([string]$AdapterName)
+    param(
+        [string]$AdapterName,
+        # Caché opcional de direcciones para procesos que consultan el estado en
+        # bucle (vigilancia). Si se omite, el comportamiento es el anterior.
+        [hashtable]$AddressCache = $null,
+        [switch]$ForceAddressRefresh
+    )
 
     if ([string]::IsNullOrWhiteSpace($AdapterName)) {
         $adapter = Get-WiFiAdapter
@@ -394,64 +618,28 @@ function Get-CurrentWiFiInfo {
     # La comparación debe estar anclada: "disconnected" no debe contar como connected.
     $info.Connected = ($info.State -match '^(?:conectado|conectada|connected)\b') -and (-not [string]::IsNullOrWhiteSpace($info.SSID))
 
+    # La vigilancia consulta el estado cada 3 s: releer todas las direcciones en
+    # cada vuelta multiplica llamadas CIM (Get-NetAdapter, Get-NetIPConfiguration,
+    # Get-NetIPAddress, Get-NetRoute) y la memoria que el worker retiene. Con la
+    # caché se refresca la dirección cada pocos segundos y se reutiliza el resto.
+    $cachedAddressUsable = ($null -ne $AddressCache) -and (-not $ForceAddressRefresh) -and
+        $AddressCache.ContainsKey('Valid') -and [bool]$AddressCache['Valid']
     $wifiAdapter = $null
-    try { $wifiAdapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { }
-
-    try {
-        # Get-NetIPConfiguration no admite -AddressFamily ni -InterfaceDescription
-        # en Windows PowerShell 5.1; se filtra por índice o alias de la interfaz.
-        $ipConfiguration = @()
-        if ($null -ne $wifiAdapter) {
-            $ipConfiguration = @(Get-NetIPConfiguration -InterfaceIndex $wifiAdapter.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1)
-        }
-        else {
-            $ipConfiguration = @(Get-NetIPConfiguration -InterfaceAlias $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1)
-        }
-        if ($ipConfiguration.Count -gt 0 -and $null -ne $ipConfiguration[0]) {
-            $ipv4 = @($ipConfiguration[0].IPv4Address) | Where-Object {
-                $null -ne $_ -and $_.IPAddress -ne "0.0.0.0" -and $_.IPAddress -notlike "169.254.*"
-            } | Select-Object -First 1
-            if ($null -ne $ipv4) { $info.IPv4 = [string]$ipv4.IPAddress }
-            $gateway = @($ipConfiguration[0].IPv4DefaultGateway) | Where-Object {
-                $null -ne $_ -and $_.NextHop -ne "0.0.0.0"
-            } | Select-Object -First 1
-            if ($null -ne $gateway) { $info.Gateway = [string]$gateway.NextHop }
-        }
+    if ($cachedAddressUsable) {
+        $info.IPv4 = [string]$AddressCache['IPv4']
+        $info.Gateway = [string]$AddressCache['Gateway']
+        if ($AddressCache.ContainsKey('Adapter')) { $wifiAdapter = $AddressCache['Adapter'] }
+        if ($AddressCache.ContainsKey('IpError')) { $info.IpError = $AddressCache['IpError'] }
     }
-    catch {
-        $info.IpError = "No se pudo leer Get-NetIPConfiguration: $($_.Exception.Message)"
-    }
-
-    # Fallbacks por índice de interfaz para configuraciones IPv4 parciales.
-    if ([string]::IsNullOrWhiteSpace($info.IPv4)) {
-        try {
-            if ($null -ne $wifiAdapter) {
-                $ipAddress = Get-NetIPAddress -InterfaceIndex $wifiAdapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                    Where-Object {
-                        $_.AddressState -eq "Preferred" -and $_.IPAddress -ne "0.0.0.0" -and $_.IPAddress -notlike "169.254.*"
-                    } | Select-Object -First 1
-            }
-            else {
-                $ipAddress = Get-NetIPAddress -InterfaceAlias $AdapterName -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                    Where-Object {
-                        $_.AddressState -eq "Preferred" -and $_.IPAddress -ne "0.0.0.0" -and $_.IPAddress -notlike "169.254.*"
-                    } | Select-Object -First 1
-            }
-            if ($null -ne $ipAddress) { $info.IPv4 = [string]$ipAddress.IPAddress }
-        }
-        catch {
-            $info.IpError = "No se pudo leer Get-NetIPAddress: $($_.Exception.Message)"
-        }
-    }
-
-    if ([string]::IsNullOrWhiteSpace($info.Gateway) -and $null -ne $wifiAdapter) {
-        try {
-            $route = Get-NetRoute -InterfaceIndex $wifiAdapter.InterfaceIndex -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
-                Sort-Object RouteMetric | Select-Object -First 1
-            if ($null -ne $route -and $route.NextHop -ne "0.0.0.0") { $info.Gateway = [string]$route.NextHop }
-        }
-        catch {
-            $info.IpError = "No se pudo leer Get-NetRoute: $($_.Exception.Message)"
+    else {
+        $wifiAdapter = Resolve-WiFiAddressInfo -Info $info -AdapterName $AdapterName
+        if ($null -ne $AddressCache) {
+            $AddressCache['Valid'] = $true
+            $AddressCache['IPv4'] = [string]$info.IPv4
+            $AddressCache['Gateway'] = [string]$info.Gateway
+            $AddressCache['Adapter'] = $wifiAdapter
+            $AddressCache['IpError'] = $info.IpError
+            $AddressCache['UpdatedAt'] = [DateTime]::Now
         }
     }
 
@@ -985,8 +1173,13 @@ function Get-VPNEndpointDetails {
 }
 
 function Get-LinkStatistics {
-    param([string]$AdapterName)
-    $adapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+    param([string]$AdapterName, [object]$Adapter = $null)
+    # Si el llamador ya tiene el objeto de adaptador (por ejemplo, la vigilancia
+    # que acaba de leer Get-NetAdapter), se reutiliza para no repetir la consulta CIM.
+    $adapter = $Adapter
+    if ($null -eq $adapter) {
+        $adapter = Get-NetAdapter -Name $AdapterName -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
     $stats = $null
     if ($null -ne $adapter) {
         try {
@@ -1853,6 +2046,7 @@ function Start-InternetMonitorWorker {
     $sampleUrl = "https://speed.cloudflare.com/__down?bytes=$sampleBytes"
     $sampleUrls = @($sampleUrl, 'https://proof.ovh.net/files/10Mb.dat', 'https://cachefly.cachefly.net/10mb.test')
     $lastErrorLog = [DateTime]::MinValue
+    $internetLoopIteration = 0
     Write-WorkerLog "Monitor de Internet iniciado: descarga estimada cada $IntervalSeconds segundos." "CYAN"
 
     while ($true) {
@@ -1885,6 +2079,17 @@ function Start-InternetMonitorWorker {
             })
         }
         Flush-WorkerEvents
+        $internetLoopIteration = [int]$internetLoopIteration + 1
+        if (($internetLoopIteration % 30) -eq 0) {
+            try {
+                $internetMemoryTrim = Invoke-WorkingSetTrim -ThresholdPrivateMB 150 -MinIntervalSeconds 600
+                if ($null -ne $internetMemoryTrim -and $internetMemoryTrim.TrimApplied) {
+                    Write-WorkerLog (Format-WorkingSetTrimText -Trim $internetMemoryTrim) "INFO"
+                    Flush-WorkerEvents
+                }
+            }
+            catch { }
+        }
         Start-Sleep -Seconds $IntervalSeconds
     }
 }
@@ -2031,14 +2236,24 @@ function Start-MonitorWorker {
     $nextRoamScan = (Get-Date).AddSeconds(10)
     $nextCredentialRequest = [DateTime]::MinValue
     $lastRoamErrorLog = [DateTime]::MinValue
+    # Memoria del worker: la vigilancia puede estar activa horas o días. Se evita
+    # repetir consultas CIM en cada vuelta y se libera el working set cuando crece.
+    $addressCache = @{ Valid = $false; IPv4 = ""; Gateway = ""; Adapter = $null; IpError = $null; UpdatedAt = [DateTime]::MinValue }
+    $addressRefreshSeconds = 9
+    $internetCheckIntervalSeconds = 15
+    $loopIteration = 0
     Write-WorkerLog "Vigilancia iniciada para '$SSID'. Revisa Wi-Fi, servicios VPN y tráfico cada 3 segundos; conmutación automática: $AutoSwitch." "CYAN"
 
     while ($true) {
         try {
-            $current = Get-CurrentWiFiInfo -AdapterName $AdapterName
+            $loopIteration++
+            $refreshAddress = (-not [bool]$addressCache['Valid']) -or
+                (((Get-Date) - [DateTime]$addressCache['UpdatedAt']).TotalSeconds -ge $addressRefreshSeconds)
+            $current = Get-CurrentWiFiInfo -AdapterName $AdapterName -AddressCache $addressCache -ForceAddressRefresh:$refreshAddress
             $currentSignalValue = if ($null -eq $current.Signal) { 0 } else { [int]$current.Signal }
             $stats = $null
-            try { $stats = Get-LinkStatistics -AdapterName $AdapterName } catch { }
+            $statsAdapter = $addressCache['Adapter']
+            try { $stats = Get-LinkStatistics -AdapterName $AdapterName -Adapter $statsAdapter } catch { }
             $statsAvailable = ($null -ne $stats -and [bool](Get-PayloadValue -Payload $stats -Name 'StatsAvailable'))
             if (-not $statsAvailable) {
                 $previousStats = $null
@@ -2124,7 +2339,10 @@ function Start-MonitorWorker {
             $vpnServer = if ($null -ne $vpnDetails) { [string](Get-PayloadValue -Payload $vpnDetails -Name 'Server') } else { "" }
             $vpnLocalIP = if ($null -ne $vpnDetails) { [string](Get-PayloadValue -Payload $vpnDetails -Name 'LocalIP') } else { "" }
 
-            if ($internetCheckedAt -eq [DateTime]::MinValue -or ((Get-Date) - $internetCheckedAt).TotalSeconds -ge 15) {
+            # Con Internet confirmado se comprueba cada 30 s; sin Internet se
+            # reintenta cada 15 s para recuperar el estado lo antes posible.
+            if ($internetCheckedAt -eq [DateTime]::MinValue -or
+                ((Get-Date) - $internetCheckedAt).TotalSeconds -ge $internetCheckIntervalSeconds) {
                 $internetCheckedAt = Get-Date
                 try {
                     $connectivity = Test-InternetConnectivity
@@ -2137,7 +2355,8 @@ function Start-MonitorWorker {
                     $internetSource = ""
                     $internetMessage = "No se pudo comprobar el acceso a Internet"
                 }
-                if ($internetOnline) { $internetFailures = 0 } else { $internetFailures++ }
+                if ($internetOnline) { $internetFailures = 0; $internetCheckIntervalSeconds = 30 }
+                else { $internetFailures++; $internetCheckIntervalSeconds = 15 }
                 if ($lastInternetState -ne $internetOnline) {
                     $lastInternetState = $internetOnline
                     if ($internetOnline) { Write-WorkerLog "Acceso a Internet confirmado." "SUCCESS" }
@@ -2152,7 +2371,10 @@ function Start-MonitorWorker {
 
             if ($AutoSwitch -and (Get-Date) -ge $nextRoamScan) {
                 $roamNow = Get-Date
-                $nextRoamScan = $roamNow.AddSeconds(20)
+                # Invoke-WiFiRoam ejecuta netsh de redes y perfiles: con el enlace
+                # sano basta revisar cada 60 s; si falla, se busca cada 20 s.
+                $roamIntervalSeconds = if ($wifiOk) { 60 } else { 20 }
+                $nextRoamScan = $roamNow.AddSeconds($roamIntervalSeconds)
                 $roam = $null
                 try {
                     $roam = Invoke-WiFiRoam -AdapterName $AdapterName -CurrentSSID $SSID `
@@ -2335,6 +2557,20 @@ function Start-MonitorWorker {
                 Flush-WorkerEvents
                 $lastErrorLog = Get-Date
             }
+        }
+
+        # Cada ~2 minutos se evalúa la memoria del worker. Solo si supera el
+        # umbral se recolecta y se devuelven al sistema las páginas inactivas;
+        # la vigilancia continúa sin reiniciarse ni perder el estado.
+        if (($loopIteration % 40) -eq 0) {
+            try {
+                $memoryTrim = Invoke-WorkingSetTrim -ThresholdPrivateMB 200 -MinIntervalSeconds 600
+                if ($null -ne $memoryTrim -and $memoryTrim.TrimApplied) {
+                    Write-WorkerLog (Format-WorkingSetTrimText -Trim $memoryTrim) "INFO"
+                    Flush-WorkerEvents
+                }
+            }
+            catch { }
         }
         Start-Sleep -Seconds 3
     }
@@ -2664,6 +2900,14 @@ $script:AutoCompleted = $false
 $script:AutoScanPending = $false
 $script:StartupScanSucceeded = $false
 $script:GraphSamples = New-Object System.Collections.Generic.List[object]
+$script:GraphVersion = 0
+$script:GraphPaintedVersion = -1
+$script:GraphResources = $null
+$script:MemoryLabel = $null
+$script:MemoryTimer = $null
+$script:MemoryAutoTrimEnabled = (-not $NoMemoryAutoTrim) -and ($MemoryAutoTrimMB -gt 0)
+$script:MemoryAutoTrimThresholdMB = $MemoryAutoTrimMB
+$script:LastUiSignature = ""
 $script:GraphPanel = $null
 $script:GraphSummaryLabel = $null
 $script:InternetKBps = 0.0
@@ -2705,9 +2949,14 @@ function Write-Log {
     elseif ($Level -eq "CYAN") { $color = [System.Drawing.Color]::FromArgb(34, 211, 238) }
 
     # Se evita Application.DoEvents(): provocaba reentrancia de ticks y clics.
-    if ($script:LogBox.TextLength -gt 524288) {
+    # El RichTextBox guarda formato por carácter, así que se mantiene acotado:
+    # al superar 128 KB se conserva solo la cola reciente del registro.
+    if ($script:LogBox.TextLength -gt 131072) {
+        $keepLines = 600
+        if ($script:LogHistory.Count -lt $keepLines) { $keepLines = $script:LogHistory.Count }
+        $recentHistory = @($script:LogHistory.GetRange($script:LogHistory.Count - $keepLines, $keepLines))
         $script:LogBox.Clear()
-        $script:LogBox.AppendText(($script:LogHistory -join "`r`n") + "`r`n")
+        $script:LogBox.AppendText(($recentHistory -join "`r`n") + "`r`n")
     }
     else {
         $script:LogBox.SelectionStart = $script:LogBox.TextLength
@@ -2861,6 +3110,9 @@ function Add-GraphSample {
     }
     [void]$script:GraphSamples.Add($sample)
     while ($script:GraphSamples.Count -gt 120) { $script:GraphSamples.RemoveAt(0) }
+    # Solo se repinta cuando entra una muestra nueva; antes bastaba con que
+    # venciera el temporizador para invalidar el panel dos veces por segundo.
+    $script:GraphVersion++
     Update-GraphSummary
     if ($null -ne $script:GraphPanel) { $script:GraphPanel.Invalidate() }
 }
@@ -2913,185 +3165,232 @@ function Draw-ConnectionIcon {
     finally { $pen.Dispose() }
 }
 
+# Los recursos GDI+ del gráfico se crean una sola vez. Antes se instanciaban y
+# destruían en cada repintado (dos veces por segundo durante horas), lo que
+# generaba basura administrada y presión constante sobre el recolector.
+function Get-GraphResources {
+    if ($null -ne $script:GraphResources) { return $script:GraphResources }
+
+    $series = @(
+        @{ Name = "WiFi RX"; Color = [System.Drawing.Color]::FromArgb(96, 165, 250); Kind = "WiFiRx" },
+        @{ Name = "WiFi TX"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238); Kind = "WiFiTx" },
+        @{ Name = "Internet"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153); Kind = "Internet" },
+        @{ Name = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(167, 139, 250); Kind = "VpnRx" },
+        @{ Name = "VPN TX"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36); Kind = "VpnTx" }
+    )
+    $seriesPens = New-Object System.Collections.Generic.List[object]
+    $seriesBrushes = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $series) {
+        $pen = [System.Drawing.Pen]::new($item.Color, 2)
+        $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+        [void]$seriesPens.Add($pen)
+        [void]$seriesBrushes.Add([System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(38, $item.Color)))
+    }
+
+    $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(51, 65, 85), 1)
+    $gridPen.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
+
+    $resources = [pscustomobject]@{
+        TitleFont = [System.Drawing.Font]::new("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+        ValueFont = [System.Drawing.Font]::new("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+        SmallFont = [System.Drawing.Font]::new("Segoe UI", 7, [System.Drawing.FontStyle]::Regular)
+        TitleBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(226, 232, 240))
+        SmallBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(148, 163, 184))
+        GridPen = $gridPen
+        Series = $series
+        SeriesPens = $seriesPens.ToArray()
+        SeriesBrushes = $seriesBrushes.ToArray()
+        LegendPens = @(
+            [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(96, 165, 250), 2),
+            [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(34, 211, 238), 2),
+            [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(52, 211, 153), 2),
+            [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(167, 139, 250), 2),
+            [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(251, 191, 36), 2)
+        )
+    }
+    $script:GraphResources = $resources
+    return $resources
+}
+
+function Clear-GraphResources {
+    if ($null -eq $script:GraphResources) { return }
+    $resources = $script:GraphResources
+    foreach ($item in @($resources.TitleFont, $resources.ValueFont, $resources.SmallFont,
+                        $resources.TitleBrush, $resources.SmallBrush, $resources.GridPen)) {
+        if ($null -ne $item) { try { $item.Dispose() } catch { } }
+    }
+    foreach ($item in $resources.SeriesPens) { if ($null -ne $item) { try { $item.Dispose() } catch { } } }
+    foreach ($item in $resources.SeriesBrushes) { if ($null -ne $item) { try { $item.Dispose() } catch { } } }
+    foreach ($item in $resources.LegendPens) { if ($null -ne $item) { try { $item.Dispose() } catch { } } }
+    $script:GraphResources = $null
+}
+
 function Draw-Graph {
     param([System.Drawing.Graphics]$Graphics, [System.Drawing.Rectangle]$Bounds)
 
-    $titleFont = [System.Drawing.Font]::new("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
-    $valueFont = [System.Drawing.Font]::new("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
-    $smallFont = [System.Drawing.Font]::new("Segoe UI", 7, [System.Drawing.FontStyle]::Regular)
-    $titleBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(226, 232, 240))
-    $smallBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(148, 163, 184))
-    $gridPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(51, 65, 85), 1)
-    $gridPen.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
-    try {
-        $Graphics.Clear([System.Drawing.Color]::FromArgb(10, 14, 23))
-        $Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        $Graphics.DrawString("Tráfico en tiempo real", $titleFont, $titleBrush, 10, 5)
-        $plotLeft = 58
-        $plotRight = [math]::Max($plotLeft + 20, $Bounds.Width - 12)
-        $plotTop = 36
-        $plotBottom = [math]::Max($plotTop + 20, $Bounds.Height - 58)
-        $plotWidth = $plotRight - $plotLeft
-        $plotHeight = $plotBottom - $plotTop
-        if ($plotWidth -lt 20 -or $plotHeight -lt 20) { return }
+    $resources = Get-GraphResources
+    $titleFont = $resources.TitleFont
+    $valueFont = $resources.ValueFont
+    $smallFont = $resources.SmallFont
+    $titleBrush = $resources.TitleBrush
+    $smallBrush = $resources.SmallBrush
+    $gridPen = $resources.GridPen
+    $Graphics.Clear([System.Drawing.Color]::FromArgb(10, 14, 23))
+    $Graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $Graphics.DrawString("Tráfico en tiempo real", $titleFont, $titleBrush, 10, 5)
+    $plotLeft = 58
+    $plotRight = [math]::Max($plotLeft + 20, $Bounds.Width - 12)
+    $plotTop = 36
+    $plotBottom = [math]::Max($plotTop + 20, $Bounds.Height - 58)
+    $plotWidth = $plotRight - $plotLeft
+    $plotHeight = $plotBottom - $plotTop
+    if ($plotWidth -lt 20 -or $plotHeight -lt 20) { return }
 
-        $maxValue = 10.0
-        $hasValidSeries = $false
-        foreach ($sample in $script:GraphSamples) {
-            if ($sample.HasWiFi -or $sample.HasInternet -or $sample.HasVpn) { $hasValidSeries = $true }
-            if ($sample.HasWiFi) {
-                if ($sample.WiFiRxKBps -gt $maxValue) { $maxValue = [double]$sample.WiFiRxKBps }
-                if ($sample.WiFiTxKBps -gt $maxValue) { $maxValue = [double]$sample.WiFiTxKBps }
-            }
-            if ($sample.HasInternet -and $sample.InternetKBps -gt $maxValue) { $maxValue = [double]$sample.InternetKBps }
-            if ($sample.HasVpn) {
-                if ($sample.VpnRxKBps -gt $maxValue) { $maxValue = [double]$sample.VpnRxKBps }
-                if ($sample.VpnTxKBps -gt $maxValue) { $maxValue = [double]$sample.VpnTxKBps }
-            }
+    $maxValue = 10.0
+    $hasValidSeries = $false
+    foreach ($sample in $script:GraphSamples) {
+        if ($sample.HasWiFi -or $sample.HasInternet -or $sample.HasVpn) { $hasValidSeries = $true }
+        if ($sample.HasWiFi) {
+            if ($sample.WiFiRxKBps -gt $maxValue) { $maxValue = [double]$sample.WiFiRxKBps }
+            if ($sample.WiFiTxKBps -gt $maxValue) { $maxValue = [double]$sample.WiFiTxKBps }
         }
-        $maxValue = [math]::Ceiling($maxValue / 10.0) * 10.0
-        if ($maxValue -le 0) { $maxValue = 10.0 }
-        for ($i = 0; $i -le 3; $i++) {
-            $y = $plotBottom - (($plotHeight * $i) / 3.0)
-            $Graphics.DrawLine($gridPen, [float]$plotLeft, [float]$y, [float]$plotRight, [float]$y)
-            $axisValue = [math]::Round(($maxValue * $i / 3.0), 1)
-            $Graphics.DrawString(("$axisValue KB/s"), $smallFont, $smallBrush, 3, [float]($y - 7))
+        if ($sample.HasInternet -and $sample.InternetKBps -gt $maxValue) { $maxValue = [double]$sample.InternetKBps }
+        if ($sample.HasVpn) {
+            if ($sample.VpnRxKBps -gt $maxValue) { $maxValue = [double]$sample.VpnRxKBps }
+            if ($sample.VpnTxKBps -gt $maxValue) { $maxValue = [double]$sample.VpnTxKBps }
         }
+    }
+    $maxValue = [math]::Ceiling($maxValue / 10.0) * 10.0
+    if ($maxValue -le 0) { $maxValue = 10.0 }
+    for ($i = 0; $i -le 3; $i++) {
+        $y = $plotBottom - (($plotHeight * $i) / 3.0)
+        $Graphics.DrawLine($gridPen, [float]$plotLeft, [float]$y, [float]$plotRight, [float]$y)
+        $axisValue = [math]::Round(($maxValue * $i / 3.0), 1)
+        $Graphics.DrawString(("$axisValue KB/s"), $smallFont, $smallBrush, 3, [float]($y - 7))
+    }
 
-        $count = $script:GraphSamples.Count
-        if (-not $hasValidSeries) {
-            $Graphics.DrawString("Esperando mediciones reales; inicia la vigilancia", $smallFont, $smallBrush, $plotLeft + 8, ($plotTop + ($plotHeight / 2.0)))
+    $count = $script:GraphSamples.Count
+    if (-not $hasValidSeries) {
+        $Graphics.DrawString("Esperando mediciones reales; inicia la vigilancia", $smallFont, $smallBrush, $plotLeft + 8, ($plotTop + ($plotHeight / 2.0)))
+    }
+    else {
+        $graphEnd = $script:GraphSamples[$count - 1].Timestamp
+        $firstTimestamp = $script:GraphSamples[0].Timestamp
+        $sampleSpan = ($graphEnd - $firstTimestamp).TotalSeconds
+        if ($sampleSpan -gt 120) {
+            $graphStart = $graphEnd.AddSeconds(-120); $graphSpan = 120.0
         }
         else {
-            $graphEnd = $script:GraphSamples[$count - 1].Timestamp
-            $firstTimestamp = $script:GraphSamples[0].Timestamp
-            $sampleSpan = ($graphEnd - $firstTimestamp).TotalSeconds
-            if ($sampleSpan -gt 120) {
-                $graphStart = $graphEnd.AddSeconds(-120); $graphSpan = 120.0
-            }
-            else {
-                $graphStart = $firstTimestamp; $graphSpan = [math]::Max(1.0, $sampleSpan)
-            }
-            $series = @(
-                @{ Name = "WiFi RX"; Color = [System.Drawing.Color]::FromArgb(96, 165, 250); Kind = "WiFiRx" },
-                @{ Name = "WiFi TX"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238); Kind = "WiFiTx" },
-                @{ Name = "Internet"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153); Kind = "Internet" },
-                @{ Name = "VPN RX"; Color = [System.Drawing.Color]::FromArgb(167, 139, 250); Kind = "VpnRx" },
-                @{ Name = "VPN TX"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36); Kind = "VpnTx" }
-            )
-            foreach ($item in $series) {
-                $points = [System.Collections.Generic.List[System.Drawing.PointF]]::new()
-                for ($i = 0; $i -lt $count; $i++) {
-                    $sample = $script:GraphSamples[$i]
-                    $hasValue = $false
-                    $value = 0.0
-                    if ($item.Kind -eq "WiFiRx") {
-                        $hasValue = [bool]$sample.HasWiFi; $value = [double]$sample.WiFiRxKBps
-                    }
-                    elseif ($item.Kind -eq "WiFiTx") {
-                        $hasValue = [bool]$sample.HasWiFi; $value = [double]$sample.WiFiTxKBps
-                    }
-                    elseif ($item.Kind -eq "Internet") {
-                        $hasValue = [bool]$sample.HasInternet; $value = [double]$sample.InternetKBps
-                    }
-                    elseif ($item.Kind -eq "VpnRx") {
-                        $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnRxKBps
-                    }
-                    else {
-                        $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnTxKBps
-                    }
-                    if (-not $hasValue) { continue }
-                    $elapsedSeconds = ($sample.Timestamp - $graphStart).TotalSeconds
-                    if ($elapsedSeconds -lt 0) { continue }
-                    $x = $plotLeft + ([math]::Min(1.0, ($elapsedSeconds / $graphSpan)) * $plotWidth)
-                    $y = $plotBottom - ([math]::Min(1.0, ($value / $maxValue)) * $plotHeight)
-                    [void]$points.Add([System.Drawing.PointF]::new([float]$x, [float]$y))
+            $graphStart = $firstTimestamp; $graphSpan = [math]::Max(1.0, $sampleSpan)
+        }
+        $series = $resources.Series
+        for ($seriesIndex = 0; $seriesIndex -lt $series.Count; $seriesIndex++) {
+            $item = $series[$seriesIndex]
+            $points = [System.Collections.Generic.List[System.Drawing.PointF]]::new()
+            for ($i = 0; $i -lt $count; $i++) {
+                $sample = $script:GraphSamples[$i]
+                $hasValue = $false
+                $value = 0.0
+                if ($item.Kind -eq "WiFiRx") {
+                    $hasValue = [bool]$sample.HasWiFi; $value = [double]$sample.WiFiRxKBps
                 }
-                if ($points.Count -eq 0) { continue }
+                elseif ($item.Kind -eq "WiFiTx") {
+                    $hasValue = [bool]$sample.HasWiFi; $value = [double]$sample.WiFiTxKBps
+                }
+                elseif ($item.Kind -eq "Internet") {
+                    $hasValue = [bool]$sample.HasInternet; $value = [double]$sample.InternetKBps
+                }
+                elseif ($item.Kind -eq "VpnRx") {
+                    $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnRxKBps
+                }
+                else {
+                    $hasValue = [bool]$sample.HasVpn; $value = [double]$sample.VpnTxKBps
+                }
+                if (-not $hasValue) { continue }
+                $elapsedSeconds = ($sample.Timestamp - $graphStart).TotalSeconds
+                if ($elapsedSeconds -lt 0) { continue }
+                $x = $plotLeft + ([math]::Min(1.0, ($elapsedSeconds / $graphSpan)) * $plotWidth)
+                $y = $plotBottom - ([math]::Min(1.0, ($value / $maxValue)) * $plotHeight)
+                [void]$points.Add([System.Drawing.PointF]::new([float]$x, [float]$y))
+            }
+            if ($points.Count -eq 0) { continue }
 
-                # GraphicsPath evita pasar Object[] a overloads de GDI+.
-                $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
-                $areaBrush = $null
-                $pen = $null
-                try {
-                    $firstPoint = $points[0]
-                    $lastPoint = $points[$points.Count - 1]
-                    $path.AddLine([float]($firstPoint.X), [float]$plotBottom, [float]($firstPoint.X), [float]($firstPoint.Y))
+            # GraphicsPath evita pasar Object[] a overloads de GDI+. El lápiz y
+            # el relleno son objetos reutilizados del conjunto de recursos.
+            $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
+            $areaBrush = $resources.SeriesBrushes[$seriesIndex]
+            $pen = $resources.SeriesPens[$seriesIndex]
+            try {
+                $firstPoint = $points[0]
+                $lastPoint = $points[$points.Count - 1]
+                $path.AddLine([float]($firstPoint.X), [float]$plotBottom, [float]($firstPoint.X), [float]($firstPoint.Y))
+                for ($pointIndex = 1; $pointIndex -lt $points.Count; $pointIndex++) {
+                    $previousPoint = $points[$pointIndex - 1]
+                    $currentPoint = $points[$pointIndex]
+                    $path.AddLine([float]($previousPoint.X), [float]($previousPoint.Y), [float]($currentPoint.X), [float]($currentPoint.Y))
+                }
+                $path.AddLine([float]($lastPoint.X), [float]($lastPoint.Y), [float]($lastPoint.X), [float]$plotBottom)
+                $path.CloseFigure()
+                $Graphics.FillPath($areaBrush, $path)
+
+                if ($points.Count -eq 1) {
+                    $Graphics.FillEllipse($pen.Brush, [float]($firstPoint.X - 3), [float]($firstPoint.Y - 3), 6.0, 6.0)
+                }
+                else {
                     for ($pointIndex = 1; $pointIndex -lt $points.Count; $pointIndex++) {
                         $previousPoint = $points[$pointIndex - 1]
                         $currentPoint = $points[$pointIndex]
-                        $path.AddLine([float]($previousPoint.X), [float]($previousPoint.Y), [float]($currentPoint.X), [float]($currentPoint.Y))
-                    }
-                    $path.AddLine([float]($lastPoint.X), [float]($lastPoint.Y), [float]($lastPoint.X), [float]$plotBottom)
-                    $path.CloseFigure()
-                    $areaBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(38, $item.Color))
-                    $Graphics.FillPath($areaBrush, $path)
-
-                    $pen = [System.Drawing.Pen]::new($item.Color, 2)
-                    $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-                    $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-                    if ($points.Count -eq 1) {
-                        $Graphics.FillEllipse($pen.Brush, [float]($firstPoint.X - 3), [float]($firstPoint.Y - 3), 6.0, 6.0)
-                    }
-                    else {
-                        for ($pointIndex = 1; $pointIndex -lt $points.Count; $pointIndex++) {
-                            $previousPoint = $points[$pointIndex - 1]
-                            $currentPoint = $points[$pointIndex]
-                            $Graphics.DrawLine($pen, [float]($previousPoint.X), [float]($previousPoint.Y), [float]($currentPoint.X), [float]($currentPoint.Y))
-                        }
+                        $Graphics.DrawLine($pen, [float]($previousPoint.X), [float]($previousPoint.Y), [float]($currentPoint.X), [float]($currentPoint.Y))
                     }
                 }
-                finally {
-                    if ($null -ne $pen) { $pen.Dispose() }
-                    if ($null -ne $areaBrush) { $areaBrush.Dispose() }
-                    $path.Dispose()
-                }
             }
-        }
-
-        if ($Bounds.Width -ge 500) {
-            $currentText = if ($script:WiFiSampleValid) {
-                "Wi-Fi RX $([math]::Round($script:WiFiRxKBps, 2)) | TX $([math]::Round($script:WiFiTxKBps, 2)) KB/s"
+            finally {
+                # El lápiz y el relleno pertenecen al conjunto de recursos
+                # compartido: no se destruyen en cada repintado.
+                $path.Dispose()
             }
-            elseif ($script:InternetSampleValid) {
-                "Internet ↓ $([math]::Round($script:InternetKBps, 1)) KB/s"
-            }
-            else { "Sin mediciones de tráfico" }
-            $Graphics.DrawString($currentText, $valueFont, $titleBrush, [float]($Bounds.Width - 330), 6)
-        }
-
-        $legendY = $Bounds.Height - 45
-        $legendX = 12
-        $wifiRxLegend = if ($script:WiFiSampleValid) { [string][math]::Round($script:WiFiRxKBps, 2) } else { "--" }
-        $wifiTxLegend = if ($script:WiFiSampleValid) { [string][math]::Round($script:WiFiTxKBps, 2) } else { "--" }
-        $internetLegend = if ($script:InternetSampleValid) { [string][math]::Round($script:InternetKBps, 1) } else { "--" }
-        $vpnRxLegend = if ($script:VpnRateValid) { [string][math]::Round($script:VpnRxKBps, 2) } else { "--" }
-        $vpnTxLegend = if ($script:VpnRateValid) { [string][math]::Round($script:VpnTxKBps, 2) } else { "--" }
-        $legends = @(
-            @{ Text = "WiFi RX $wifiRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(96, 165, 250) },
-            @{ Text = "WiFi TX $wifiTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238) },
-            @{ Text = "Internet $internetLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153) },
-            @{ Text = "VPN RX $vpnRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(167, 139, 250) },
-            @{ Text = "VPN TX $vpnTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
-        )
-        foreach ($item in $legends) {
-            $legendText = [string]$item.Text
-            $legendWidth = 25 + [int]($Graphics.MeasureString($legendText, $smallFont).Width)
-            if ($legendX -gt 12 -and ($legendX + $legendWidth -gt $plotRight)) {
-                $legendX = 12
-                $legendY += 15
-            }
-            if ($legendY + 12 -gt $Bounds.Height) { break }
-            $legendPen = [System.Drawing.Pen]::new($item.Color, 2)
-            try { $Graphics.DrawLine($legendPen, [float]$legendX, [float]($legendY + 7), [float]($legendX + 14), [float]($legendY + 7)) }
-            finally { $legendPen.Dispose() }
-            $Graphics.DrawString($legendText, $smallFont, $smallBrush, [float]($legendX + 19), [float]$legendY)
-            $legendX += $legendWidth
         }
     }
-    finally {
-        $titleFont.Dispose(); $valueFont.Dispose(); $smallFont.Dispose()
-        $titleBrush.Dispose(); $smallBrush.Dispose(); $gridPen.Dispose()
+
+    if ($Bounds.Width -ge 500) {
+        $currentText = if ($script:WiFiSampleValid) {
+            "Wi-Fi RX $([math]::Round($script:WiFiRxKBps, 2)) | TX $([math]::Round($script:WiFiTxKBps, 2)) KB/s"
+        }
+        elseif ($script:InternetSampleValid) {
+            "Internet ↓ $([math]::Round($script:InternetKBps, 1)) KB/s"
+        }
+        else { "Sin mediciones de tráfico" }
+        $Graphics.DrawString($currentText, $valueFont, $titleBrush, [float]($Bounds.Width - 330), 6)
+    }
+
+    $legendY = $Bounds.Height - 45
+    $legendX = 12
+    $wifiRxLegend = if ($script:WiFiSampleValid) { [string][math]::Round($script:WiFiRxKBps, 2) } else { "--" }
+    $wifiTxLegend = if ($script:WiFiSampleValid) { [string][math]::Round($script:WiFiTxKBps, 2) } else { "--" }
+    $internetLegend = if ($script:InternetSampleValid) { [string][math]::Round($script:InternetKBps, 1) } else { "--" }
+    $vpnRxLegend = if ($script:VpnRateValid) { [string][math]::Round($script:VpnRxKBps, 2) } else { "--" }
+    $vpnTxLegend = if ($script:VpnRateValid) { [string][math]::Round($script:VpnTxKBps, 2) } else { "--" }
+    $legends = @(
+        @{ Text = "WiFi RX $wifiRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(96, 165, 250) },
+        @{ Text = "WiFi TX $wifiTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(34, 211, 238) },
+        @{ Text = "Internet $internetLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(52, 211, 153) },
+        @{ Text = "VPN RX $vpnRxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(167, 139, 250) },
+        @{ Text = "VPN TX $vpnTxLegend KB/s"; Color = [System.Drawing.Color]::FromArgb(251, 191, 36) }
+    )
+    for ($legendIndex = 0; $legendIndex -lt $legends.Count; $legendIndex++) {
+        $item = $legends[$legendIndex]
+        $legendText = [string]$item.Text
+        $legendWidth = 25 + [int]($Graphics.MeasureString($legendText, $smallFont).Width)
+        if ($legendX -gt 12 -and ($legendX + $legendWidth -gt $plotRight)) {
+            $legendX = 12
+            $legendY += 15
+        }
+        if ($legendY + 12 -gt $Bounds.Height) { break }
+        $legendPen = $resources.LegendPens[$legendIndex]
+        $Graphics.DrawLine($legendPen, [float]$legendX, [float]($legendY + 7), [float]($legendX + 14), [float]($legendY + 7))
+        $Graphics.DrawString($legendText, $smallFont, $smallBrush, [float]($legendX + 19), [float]$legendY)
+        $legendX += $legendWidth
     }
 }
 
@@ -4167,15 +4466,22 @@ function Check-BackgroundJobs {
             continue
         }
         try {
-            $receiveErrors = @()
-            $results = @($job | Receive-Job -ErrorAction Continue -ErrorVariable receiveErrors)
-            foreach ($receiveError in @($receiveErrors)) {
-                if ($null -ne $receiveError) {
-                    Write-Log "Error al leer la tarea '$name': $(Get-ErrorDiagnosticText -ErrorRecord $receiveError)" "WARN"
+            # Receive-Job sobre una tarea sin datos sigue teniendo coste de
+            # serialización. Se consulta antes HasMoreData para no vaciar en balde
+            # miles de veces por sesión (el temporizador pasa cada segundo).
+            $hasData = $true
+            try { $hasData = [bool]$job.HasMoreData } catch { $hasData = $true }
+            if ($hasData) {
+                $receiveErrors = @()
+                $results = @($job | Receive-Job -ErrorAction Continue -ErrorVariable receiveErrors)
+                foreach ($receiveError in @($receiveErrors)) {
+                    if ($null -ne $receiveError) {
+                        Write-Log "Error al leer la tarea '$name': $(Get-ErrorDiagnosticText -ErrorRecord $receiveError)" "WARN"
+                    }
                 }
-            }
-            foreach ($result in $results) {
-                if ($null -ne $result) { Handle-BackgroundResult -Result $result }
+                foreach ($result in $results) {
+                    if ($null -ne $result) { Handle-BackgroundResult -Result $result }
+                }
             }
         }
         catch { Write-Log "Error al leer la tarea '$name': $(Get-ErrorDiagnosticText -ErrorRecord $_)" "WARN" }
@@ -4263,9 +4569,19 @@ function Check-BackgroundJobs {
             }
         }
     }
-    Update-GraphSummary
-    if ($null -ne $script:GraphPanel) { $script:GraphPanel.Invalidate() }
-    Update-ControlState
+    # El gráfico se invalida solo cuando hay muestras nuevas; el estado de los
+    # controles se recalcula únicamente si cambió alguna tarea en curso.
+    if ($script:GraphVersion -ne $script:GraphPaintedVersion) {
+        $script:GraphPaintedVersion = $script:GraphVersion
+        Update-GraphSummary
+        if ($null -ne $script:GraphPanel) { $script:GraphPanel.Invalidate() }
+    }
+    $uiSignature = "{0}|{1}|{2}|{3}" -f $script:BackgroundJobs.Count, $script:Monitoring,
+        [string]$script:TargetSSID, [bool]$script:CredentialDialogOpen
+    if ($uiSignature -ne $script:LastUiSignature) {
+        $script:LastUiSignature = $uiSignature
+        Update-ControlState
+    }
     if ($null -ne $script:PendingCredentialRequest -and -not $script:CredentialDialogOpen) {
         $credentialRequest = $script:PendingCredentialRequest
         $script:PendingCredentialRequest = $null
@@ -4365,6 +4681,100 @@ function Start-Monitoring {
 }
 
 # ============================================================================
+# Memoria de la interfaz: indicador, liberación y reporte bajo demanda.
+# ============================================================================
+function Get-WorkerProcessSummary {
+    # Coste de las tareas Start-Job (cada una es un proceso aparte). Se consulta
+    # solo cuando el usuario pide el reporte: no se ejecuta en el bucle de la UI.
+    $summary = [pscustomobject]@{ Count = 0; WorkingSetMB = 0.0; Detail = @() }
+    $detail = New-Object System.Collections.Generic.List[string]
+    try {
+        $children = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$PID" -ErrorAction Stop)
+        foreach ($child in $children) {
+            $childProcess = $null
+            try { $childProcess = Get-Process -Id ([int]$child.ProcessId) -ErrorAction Stop } catch { $childProcess = $null }
+            if ($null -eq $childProcess) { continue }
+            $childMB = [math]::Round($childProcess.WorkingSet64 / 1048576.0, 1)
+            $summary.Count++
+            $summary.WorkingSetMB += $childMB
+            [void]$detail.Add(("  PID {0}: {1} MB" -f $childProcess.Id, $childMB))
+        }
+    }
+    catch { }
+    $summary.WorkingSetMB = [math]::Round($summary.WorkingSetMB, 1)
+    $summary.Detail = $detail.ToArray()
+    return $summary
+}
+
+function Update-MemoryLabel {
+    if ($null -eq $script:MemoryLabel) { return }
+    $memory = Get-CurrentProcessMemory
+    if (-not $memory.Available) { $script:MemoryLabel.Text = "RAM app: no disponible"; return }
+    $autoText = if ($script:MemoryAutoTrimEnabled) { "auto $($script:MemoryAutoTrimThresholdMB) MB" } else { "auto off" }
+    $script:MemoryLabel.Text = ("RAM: {0} MB (privada {1} MB) | tareas: {2} | {3}" -f
+        $memory.WorkingSetMB, $memory.PrivateMB, $script:BackgroundJobs.Count, $autoText)
+}
+
+function Invoke-MemoryMaintenance {
+    param([switch]$Force)
+    if (-not $Force -and -not $script:MemoryAutoTrimEnabled) {
+        Update-MemoryLabel
+        return $null
+    }
+    $threshold = if ($Force) { 0 } else { $script:MemoryAutoTrimThresholdMB }
+    $trim = Invoke-WorkingSetTrim -ThresholdPrivateMB $threshold -MinIntervalSeconds 600 -Force:$Force
+    Update-MemoryLabel
+    if ($null -ne $trim -and $trim.TrimApplied) {
+        Write-Log (Format-WorkingSetTrimText -Trim $trim) "INFO"
+    }
+    return $trim
+}
+
+function Show-MemoryReport {
+    param([switch]$Trim)
+
+    # La liberación se ejecuta antes de medir para que el reporte muestre el
+    # resultado real (working set antes y después) y no una cifra intermedia.
+    $trimText = ""
+    if ($Trim) {
+        $trim = Invoke-MemoryMaintenance -Force
+        $trimText = Format-WorkingSetTrimText -Trim $trim
+    }
+    $memory = Get-CurrentProcessMemory -IncludeManagedHeap
+    $workers = Get-WorkerProcessSummary
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add("Wi-Fi Lock & VPN Shield v4.0 - uso de memoria")
+    [void]$lines.Add("")
+    [void]$lines.Add("Proceso de la interfaz (PID $PID):")
+    [void]$lines.Add("  Working set:            $($memory.WorkingSetMB) MB")
+    [void]$lines.Add("  Memoria privada:        $($memory.PrivateMB) MB")
+    [void]$lines.Add("  Montículo administrado: $($memory.ManagedMB) MB")
+    [void]$lines.Add("  Subprocesos: $($memory.Threads) | identificadores: $($memory.Handles)")
+    [void]$lines.Add("")
+    [void]$lines.Add("Tareas en segundo plano registradas: $($script:BackgroundJobs.Count)")
+    if ($workers.Count -gt 0) {
+        [void]$lines.Add("Procesos de tareas (Start-Job): $($workers.Count) con $($workers.WorkingSetMB) MB en total")
+        foreach ($detailLine in $workers.Detail) { [void]$lines.Add($detailLine) }
+    }
+    else {
+        [void]$lines.Add("Sin procesos de tareas hijos de este proceso.")
+    }
+    [void]$lines.Add("")
+    $autoText = if ($script:MemoryAutoTrimEnabled) { "activa (umbral $($script:MemoryAutoTrimThresholdMB) MB privados)" } else { "desactivada" }
+    [void]$lines.Add("Liberación automática del working set: $autoText")
+    [void]$lines.Add("El registro visible se limita a 128 KB y las muestras del gráfico a 120 puntos.")
+    [void]$lines.Add("")
+    [void]$lines.Add("Cada tarea Start-Job es un proceso PowerShell completo: detener la vigilancia")
+    [void]$lines.Add("y el monitor de Internet devuelve al sistema la memoria de esos procesos.")
+    if (-not [string]::IsNullOrWhiteSpace($trimText)) {
+        [void]$lines.Add("")
+        [void]$lines.Add($trimText)
+    }
+    [System.Windows.Forms.MessageBox]::Show(($lines -join "`r`n"), "Memoria del programa",
+        [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+}
+
+# ============================================================================
 # Construcción de la interfaz
 # ============================================================================
 $form = New-Object System.Windows.Forms.Form
@@ -4384,7 +4794,9 @@ $root.RowCount = 5
 $root.BackColor = [System.Drawing.Color]::FromArgb(10, 14, 23)
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 64)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 350)))
-[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
+# 90 px: la barra de registro aloja ahora también el botón de memoria y debe
+# poder envolver sus controles en ventanas estrechas sin recortarlos.
+[void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 90)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
 [void]$root.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 58)))
 $form.Controls.Add($root)
@@ -4634,6 +5046,8 @@ $btnFast = New-UIButton -Text "Fast.com (navegador)" -BackColor ([System.Drawing
 $logBar.Controls.Add($btnFast)
 $btnCloudflare = New-UIButton -Text "Cloudflare (navegador)" -BackColor ([System.Drawing.Color]::FromArgb(2, 132, 199)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 155
 $logBar.Controls.Add($btnCloudflare)
+$btnMemory = New-UIButton -Text "[RAM] Liberar memoria" -BackColor ([System.Drawing.Color]::FromArgb(71, 85, 105)) -ForeColor ([System.Drawing.Color]::White) -Height 24 -FontSize 8 -Width 150
+$logBar.Controls.Add($btnMemory)
 $script:ChkAutoScroll = New-Object System.Windows.Forms.CheckBox
 $script:ChkAutoScroll.Text = "Auto-scroll"
 $script:ChkAutoScroll.Checked = $true
@@ -4667,6 +5081,15 @@ $footerPanel.Controls.Add($script:StatusLabel)
 $script:SubStatusLabel = New-UILabel -Text "Perfiles guardados: conmutación automática; redes nuevas requieren autorización" -Size 8.5 -Color ([System.Drawing.Color]::FromArgb(100, 116, 139))
 $script:SubStatusLabel.Location = New-Object System.Drawing.Point(14, 32)
 $footerPanel.Controls.Add($script:SubStatusLabel)
+# Indicador de memoria: working set y bytes privados del proceso de la interfaz.
+# Se actualiza cada 20 s junto con la liberación automática del working set.
+$script:MemoryLabel = New-UILabel -Text "RAM app: midiendo..." -Size 8 -Color ([System.Drawing.Color]::FromArgb(148, 163, 184))
+$script:MemoryLabel.AutoSize = $false
+$script:MemoryLabel.Dock = 'Right'
+$script:MemoryLabel.Width = 300
+$script:MemoryLabel.Padding = New-Object System.Windows.Forms.Padding(0, 0, 14, 0)
+$script:MemoryLabel.TextAlign = 'MiddleRight'
+$footerPanel.Controls.Add($script:MemoryLabel)
 
 # ============================================================================
 # Eventos de la UI
@@ -4874,6 +5297,7 @@ $btnCopyLog.Add_Click({
     }
     catch { Write-Log "No se pudo copiar al portapapeles: $($_.Exception.Message)" "WARN" }
 })
+$btnMemory.Add_Click({ Show-MemoryReport -Trim })
 $btnClearLog.Add_Click({
     $script:LogBox.Clear()
     $script:LogHistory.Clear()
@@ -4905,6 +5329,9 @@ $script:ListNetworks.Add_SelectedIndexChanged({
 $form.Add_FormClosing({
     $script:FormClosing = $true
     if ($null -ne $script:UiTimer) { $script:UiTimer.Stop(); $script:UiTimer.Dispose() }
+    if ($null -ne $script:MemoryTimer) { $script:MemoryTimer.Stop(); $script:MemoryTimer.Dispose() }
+    # Los recursos GDI+ del gráfico viven toda la sesión: se liberan al cerrar.
+    Clear-GraphResources
     foreach ($job in @($script:BackgroundJobs.Values)) {
         try {
             if ($null -ne $job -and $job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
@@ -4921,9 +5348,23 @@ $form.Add_Shown({
 })
 
 $script:UiTimer = New-Object System.Windows.Forms.Timer
-$script:UiTimer.Interval = 500
+# 1 s es suficiente para resultados de tareas y gráfico (las muestras llegan cada
+# 3 s) y reduce a la mitad el trabajo del hilo de la interfaz.
+$script:UiTimer.Interval = 1000
 $script:UiTimer.Add_Tick({ Check-BackgroundJobs })
 $script:UiTimer.Start()
+
+$script:MemoryTimer = New-Object System.Windows.Forms.Timer
+$script:MemoryTimer.Interval = 20000
+$script:MemoryTimer.Add_Tick({
+    try {
+        Update-MemoryLabel
+        if ($script:MemoryAutoTrimEnabled) { $null = Invoke-MemoryMaintenance }
+    }
+    catch { }
+})
+$script:MemoryTimer.Start()
+Update-MemoryLabel
 $script:UiReady = $true
 Update-ControlState
 [System.Windows.Forms.Application]::Run($form)

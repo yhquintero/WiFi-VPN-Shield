@@ -36,6 +36,26 @@ Si no hay una red con perfil guardado, el programa lo indica y no intenta adivin
 credenciales. La opción **Red sin perfil** permite autorizar la introducción de la
 contraseña y crear el perfil mediante Windows.
 
+### Comprobación de sintaxis y codificación
+
+Los `.ps1` del repositorio se guardan en **UTF-8 con un único BOM**. Un BOM duplicado no
+rompe la codificación de los acentos, pero sí el arranque: PowerShell consume el primer BOM
+y el segundo queda como `U+FEFF` justo antes de `<#`, con lo que el bloque de ayuda se
+interpreta como código y el error aparece en mitad de la descripción (por ejemplo
+`Token inesperado "GHz"`). Ese fue exactamente el fallo de la iteración anterior.
+
+`Tools/Test-Sintaxis.ps1` comprueba cada archivo con el parser real de PowerShell y con
+reglas de codificación, sin ejecutar nada:
+
+```powershell
+.\Tools\Test-Sintaxis.ps1
+.\Tools\Test-Sintaxis.ps1 -Ruta .\WiFi-VPN-Shield-v4.ps1
+```
+
+Verifica cuatro cosas por archivo: un solo BOM UTF-8 al inicio, ausencia de `U+FEFF` sueltos,
+decodificación UTF-8 estricta y cero errores de `Parser::ParseFile`. Devuelve código de
+salida `1` si algo falla.
+
 ### Conmutación automática de redes
 
 - La casilla **Cambiar red auto** activa la conmutación durante la vigilancia.
@@ -219,6 +239,9 @@ DNS, TCP y proxy antes de cambiar cualquier endpoint.
 
 Ejecuta las siguientes comprobaciones:
 
+0. Ejecuta `.\Tools\Test-Sintaxis.ps1` y confirma que los tres scripts dan `[OK]`. Si
+   aparece `BOM UTF-8 duplicado`, vuelve a guardar el archivo en UTF-8 con un solo BOM antes
+   de probarlo.
 1. Ejecuta `.\WiFi-VPN-Shield-v4.ps1` desde `D:\Proyectos\Github\WiFi-VPN-Shield` con
    Windows PowerShell 5.1 y repite con PowerShell 7.
 2. Confirma que el log muestra `Script cargado` con la ruta de este archivo,

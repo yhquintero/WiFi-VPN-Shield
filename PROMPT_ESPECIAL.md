@@ -83,6 +83,10 @@ Esta iteración usa el mismo criterio para este proyecto:
 - Herramienta `Tools/Optimizar-RAM.ps1`: informe de RAM del sistema, procesos principales,
   patrones de consumo y liberación opcional del working set con confirmación; nunca termina
   procesos ni modifica el arranque.
+- Herramienta `Tools/Test-Sintaxis.ps1`: valida con el parser real de PowerShell que cada
+  `.ps1` tenga un único BOM UTF-8, ningún `U+FEFF` interno y cero errores de sintaxis. Se
+  añadió tras detectar que un BOM duplicado convertía el bloque de ayuda en código y
+  abortaba el arranque con `Token inesperado "GHz"`.
 
 ### Validación pendiente en Windows 11
 

@@ -221,6 +221,74 @@ botones sin eliminar ninguna acción:
 - La comprobación visual debe incluir Windows 11, escala de pantalla y ventana
   maximizada. La validación estática no demuestra el aspecto renderizado.
 
+## Optimizador de RAM (aplicación independiente)
+
+[`Optimizador-RAM-v1.ps1`](Optimizador-RAM-v1.ps1) es un programa **aparte** del shield:
+no importa ni depende de `Wi-Fi-VPN-Shield-v4.ps1`, no toca Wi-Fi ni VPN y se puede copiar a
+cualquier carpeta. Usa la misma identidad visual (paleta, cabecera con acento cian, tarjetas,
+botones compactos, lista oscura y registro de eventos), así que se siente parte del mismo
+producto sin compartir código.
+
+```powershell
+cd 'D:\Proyectos\Github\WiFi-VPN-Shield'
+.\Optimizador-RAM-v1.ps1
+.\Optimizador-RAM-v1.ps1 -UmbralMB 200 -IntervaloActualizacionSegundos 5
+.\Optimizador-RAM-v1.ps1 -OcultarSistema
+```
+
+### Qué muestra
+
+- **Todas las aplicaciones y procesos** con memoria de trabajo, memoria privada, CPU
+  aproximada por intervalo, si responden y si son procesos del sistema (marcados `[S]`).
+  La lista es de dibujado propio: nombre, datos y barra proporcional al mayor consumidor,
+  con color verde/ámbar/rojo según el tamaño.
+- **Memoria del sistema** en tiempo real: total, en uso, disponible y compromiso, leídos con
+  `GlobalMemoryStatusEx` (sin consultas CIM en el bucle). La cabecera muestra el porcentaje y
+  una barra de estado.
+- **Mayor consumo** (cinco procesos principales) y **recomendaciones** recalculadas cada
+  15 segundos: navegadores con muchas pestañas, fondos animados, indexadores, clientes
+  Electron, consolas PowerShell y aplicaciones que no responden.
+
+### Qué permite hacer
+
+| Acción | Efecto |
+| --- | --- |
+| **Liberar RAM** | Libera el working set de las aplicaciones de usuario por encima del umbral, con confirmación previa y resumen de cuánto se devolvió. |
+| **Liberar seleccionada** | Ajusta solo el proceso elegido y registra el antes/después. |
+| **Finalizar app** | Cierra la aplicación seleccionada con confirmación explícita; los procesos del sistema, el antivirus y el shell están bloqueados. |
+| **Recomendaciones** | Explica el consumo detectado y ofrece abrir *Configuración > Aplicaciones > Inicio*. |
+| **Guardar informe** | Exporta memoria, procesos y recomendaciones a un `.txt` en UTF-8. |
+| **Refrescar / Ordenar** | Ordena por memoria, CPU, nombre o PID; la actualización automática (3 s por defecto) se puede pausar. |
+
+Además, el programa libera **su propia** memoria cuando supera 250 MB y aplica la misma
+política de registro acotado (128 KB) que el shield.
+
+### Límites, dichos claramente
+
+- Liberar memoria **no reduce el consumo de fondo**: devuelve páginas inactivas y los procesos
+  las vuelven a paginar cuando las necesitan. El consumo real solo baja cerrando aplicaciones
+  o reiniciando.
+- Sin elevación, algunos procesos de otros usuarios no se pueden ajustar; el registro lo
+  avisa al iniciar.
+- No desactiva el archivo de paginación, no cambia servicios ni el arranque: solo permite
+  abrir esa página de Configuración para que el usuario decida.
+- La herramienta de consola `Tools/Optimizar-RAM.ps1` sigue existiendo para diagnóstico
+  rápido sin interfaz.
+
+### Validación pendiente en Windows 11
+
+1. Abrir `Optimizador-RAM-v1.ps1` con PowerShell 5.1 y con PowerShell 7 (sin y con
+   administrador) y comprobar que la lista, las barras y el porcentaje de cabecera se
+   actualizan sin parpadeos ni excepciones.
+2. Comparar la memoria de trabajo que muestra la lista con la del Administrador de tareas
+   para tres aplicaciones conocidas (Edge, Explorador, WhatsApp).
+3. Pulsar **Liberar RAM** y verificar que el resumen coincide con la diferencia de memoria
+   disponible antes y después, y que ninguna aplicación se cierra.
+4. Finalizar una aplicación de prueba y confirmar que el proceso desaparece y que los
+   procesos protegidos no se pueden cerrar.
+5. Dejar la ventana abierta 10 minutos y comprobar que la memoria del propio optimizador
+   (`RAM app:` en el pie) se mantiene estable.
+
 ## Prompt profesional reutilizable
 
 [`PROMPT_ESPECIAL.md`](PROMPT_ESPECIAL.md) contiene un único prompt para aplicar en
@@ -239,7 +307,7 @@ DNS, TCP y proxy antes de cambiar cualquier endpoint.
 
 Ejecuta las siguientes comprobaciones:
 
-0. Ejecuta `.\Tools\Test-Sintaxis.ps1` y confirma que los tres scripts dan `[OK]`. Si
+0. Ejecuta `.\Tools\Test-Sintaxis.ps1` y confirma que todos los scripts dan `[OK]`. Si
    aparece `BOM UTF-8 duplicado`, vuelve a guardar el archivo en UTF-8 con un solo BOM antes
    de probarlo.
 1. Ejecuta `.\WiFi-VPN-Shield-v4.ps1` desde `D:\Proyectos\Github\WiFi-VPN-Shield` con

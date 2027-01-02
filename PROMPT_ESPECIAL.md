@@ -87,6 +87,11 @@ Esta iteración usa el mismo criterio para este proyecto:
   `.ps1` tenga un único BOM UTF-8, ningún `U+FEFF` interno y cero errores de sintaxis. Se
   añadió tras detectar que un BOM duplicado convertía el bloque de ayuda en código y
   abortaba el arranque con `Token inesperado "GHz"`.
+- Aplicación independiente `Optimizador-RAM-v1.ps1`: misma identidad visual que el shield,
+  lista de dibujado propio con todas las aplicaciones, memoria del sistema por
+  `GlobalMemoryStatusEx` (sin CIM en el bucle), liberación de working set global o por
+  proceso, finalización con confirmación, recomendaciones de rendimiento, informe en texto
+  y política de memoria propia. No depende del shield ni toca Wi-Fi/VPN.
 
 ### Validación pendiente en Windows 11
 

@@ -1,4 +1,4 @@
-﻿﻿<#
+﻿<#
 .SYNOPSIS
     Wi-Fi Lock & VPN Shield v4.0 para Windows 11 / MediaTek MT7921.
 .DESCRIPTION
